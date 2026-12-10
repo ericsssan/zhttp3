@@ -55,10 +55,11 @@ pub fn decode(
 
     const is_huffman = (src[0] & 0x80) != 0;
     const hdr = try int.decode(src, 7);
-    const str_len: usize = @intCast(hdr.value);
-    const consumed = hdr.consumed + str_len;
-
-    if (consumed > src.len) return error.Incomplete;
+    // str_len comes off the wire and may be anywhere up to 2^64-1. Compare it
+    // against the remaining input before adding or casting, so it can neither
+    // overflow nor truncate on 32-bit targets.
+    if (hdr.value > src.len - hdr.consumed) return error.Incomplete;
+    const consumed = hdr.consumed + @as(usize, @intCast(hdr.value));
 
     const raw = src[hdr.consumed..consumed];
 
@@ -139,6 +140,14 @@ test "encode/decode round-trip: Huffman and literal paths" {
 
 test "decode: incomplete returns error" {
     const src = [_]u8{ 0x05, 'h', 'i' }; // claims 5 bytes but only 2 available
+    var scratch: [32]u8 = undefined;
+    try std.testing.expectError(error.Incomplete, decode(&src, &scratch));
+}
+
+test "decode: length near 2^64 returns Incomplete instead of overflowing (#2)" {
+    // 7-bit prefix all ones, then continuation bytes encoding 2^64 - 1.
+    // hdr.consumed + str_len used to overflow.
+    const src = [_]u8{ 0x7f, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 };
     var scratch: [32]u8 = undefined;
     try std.testing.expectError(error.Incomplete, decode(&src, &scratch));
 }

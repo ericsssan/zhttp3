@@ -93,7 +93,7 @@ pub fn decode(
 
     // Compute base.
     const actual_base: u64 = if (s_bit == 0)
-        actual_ric + delta_base_r.value
+        std.math.add(u64, actual_ric, delta_base_r.value) catch return error.InvalidInput
     else blk: {
         if (delta_base_r.value >= actual_ric) return error.InvalidInput;
         break :blk actual_ric - delta_base_r.value - 1;
@@ -163,8 +163,10 @@ pub fn decode(
             const name_len_r = try int.decode(buf[pos..], 3);
             pos += name_len_r.consumed;
 
+            // Compare against the remaining input before adding or casting:
+            // name_len_r.value is attacker-controlled and may be up to 2^64-1.
+            if (name_len_r.value > buf.len - pos) return error.Incomplete;
             const name_len: usize = @intCast(name_len_r.value);
-            if (pos + name_len > buf.len) return error.Incomplete;
             const name_raw = buf[pos .. pos + name_len];
             pos += name_len;
 
@@ -219,7 +221,7 @@ inline fn dynAbsolute(base: u64, idx: u64, post_base: bool) ?u64 {
         return base +| idx;
     } else {
         // relative: absolute = base - 1 - idx
-        if (idx + 1 > base) return null;
+        if (idx >= base) return null;
         return base - 1 - idx;
     }
 }
@@ -374,4 +376,66 @@ test "encode/decode round-trip: dynamic table entries" {
         try std.testing.expectEqualStrings(expected.name, got.name);
         try std.testing.expectEqualStrings(expected.value, got.value);
     }
+}
+
+// ---- Regression tests: attacker-controlled integers (#2) ------------------
+
+test "decode: value length near 2^64 returns Incomplete (#2 PoC)" {
+    // HEADERS block: RIC=0, Base=0, literal with static name ref (:path),
+    // value length ≈ 2^64. Panicked with "integer overflow" in string.zig.
+    const buf = [_]u8{ 0x00, 0x00, 0x51, 0x7f, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 };
+    var fields: [8]Field = undefined;
+    var strings: [256]u8 = undefined;
+    try std.testing.expectError(error.Incomplete, decode(&buf, &fields, &strings, null, 0));
+}
+
+test "decode: literal name length 2^64-1 returns Incomplete (#2)" {
+    // Literal Field Line with Literal Name, H=0, name length 2^64-1.
+    // pos + name_len overflowed.
+    var buf: [16]u8 = undefined;
+    buf[0] = 0x00;
+    buf[1] = 0x00;
+    const n = try int.encode(buf[2..], 3, std.math.maxInt(u64));
+    buf[2] |= 0x20;
+    var fields: [8]Field = undefined;
+    var strings: [256]u8 = undefined;
+    try std.testing.expectError(error.Incomplete, decode(buf[0 .. 2 + n], &fields, &strings, null, 0));
+}
+
+test "decode: relative dynamic index 2^64-1 returns InvalidInput (#2)" {
+    // Indexed Field Line, T=0, relative index 2^64-1. idx + 1 overflowed in dynAbsolute.
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 512);
+
+    var buf: [16]u8 = undefined;
+    buf[0] = 0x00; // RIC = 0
+    buf[1] = 0x00; // S=0, Delta Base = 0
+    const n = try int.encode(buf[2..], 6, std.math.maxInt(u64));
+    buf[2] |= 0x80; // 1 T=0
+    var fields: [8]Field = undefined;
+    var strings: [256]u8 = undefined;
+    try std.testing.expectError(error.InvalidInput, decode(buf[0 .. 2 + n], &fields, &strings, &dyn, 0));
+
+    // Same for a Literal Field Line with (dynamic) Name Reference.
+    const m = try int.encode(buf[2..], 4, std.math.maxInt(u64));
+    buf[2] |= 0x40; // 0 1 N=0 T=0
+    try std.testing.expectError(error.InvalidInput, decode(buf[0 .. 2 + m], &fields, &strings, &dyn, 0));
+}
+
+test "decode: Delta Base 2^64-1 returns InvalidInput (#2)" {
+    // RIC=1 with S=0 and Delta Base 2^64-1: RIC + Delta Base overflowed.
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.insert("a", "b");
+
+    var buf: [16]u8 = undefined;
+    // Encoded RIC 1 decodes to RIC 1 with this decoder (see #7 for RFC 9204
+    // §4.5.1.1 conformance of the RIC encoding).
+    buf[0] = 0x01;
+    const n = try int.encode(buf[1..], 7, std.math.maxInt(u64)); // S=0
+    var fields: [8]Field = undefined;
+    var strings: [256]u8 = undefined;
+    try std.testing.expectError(error.InvalidInput, decode(buf[0 .. 1 + n], &fields, &strings, &dyn, 1));
 }

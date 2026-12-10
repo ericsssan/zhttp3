@@ -64,7 +64,11 @@ fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error
     var pos = name_idx.consumed;
 
     const name: []const u8 = if (t_bit == 1) blk: {
-        const entry = static_table.get(@intCast(name_idx.value)) orelse
+        // The static table has 99 entries; anything that does not fit in a
+        // u7 is out of range too, and get() returns null for 99..127.
+        const static_idx = std.math.cast(u7, name_idx.value) orelse
+            return error.InvalidIndex;
+        const entry = static_table.get(static_idx) orelse
             return error.InvalidIndex;
         break :blk entry.name;
     } else blk: {
@@ -91,8 +95,10 @@ fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) E
     const name_len_r = try int.decode(buf, 5);
     var pos = name_len_r.consumed;
 
-    const name_raw_len = @as(usize, @intCast(name_len_r.value));
-    if (pos + name_raw_len > buf.len) return error.Incomplete;
+    // Compare against the remaining input before adding or casting:
+    // name_len_r.value is attacker-controlled and may be up to 2^64-1.
+    if (name_len_r.value > buf.len - pos) return error.Incomplete;
+    const name_raw_len: usize = @intCast(name_len_r.value);
     const name_raw = buf[pos .. pos + name_raw_len];
     pos += name_raw_len;
 
@@ -117,7 +123,8 @@ fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) E
 fn setCapacity(buf: []const u8, table: *DynamicTable) Error!usize {
     if ((buf[0] & 0x20) == 0) return error.Incomplete; // not 001xxxxx → malformed
     const cap = try int.decode(buf, 5);
-    table.setCapacity(@intCast(cap.value)) catch return error.TableError;
+    const new_capacity = std.math.cast(usize, cap.value) orelse return error.TableError;
+    table.setCapacity(new_capacity) catch return error.TableError;
     return cap.consumed;
 }
 
@@ -200,4 +207,72 @@ test "processInstruction: insert with dynamic name reference" {
     const e = t.get(1).?;
     try std.testing.expectEqualStrings("my-header", e.name);
     try std.testing.expectEqualStrings("second", e.value);
+}
+
+// ---- Regression tests: attacker-controlled integers (#2) ------------------
+
+test "processInstruction: static name index beyond u7 returns InvalidIndex (#2)" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 512);
+    var scratch: [512]u8 = undefined;
+
+    // Insert With Name Reference, T=1, static index 63 + 127 = 190.
+    try std.testing.expectError(
+        error.InvalidIndex,
+        processInstruction(&[_]u8{ 0xff, 0x7f, 0x00 }, &t, &scratch),
+    );
+}
+
+test "processInstruction: static name index in 99..127 returns InvalidIndex (#2)" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 512);
+    var scratch: [512]u8 = undefined;
+
+    // T=1, static index 63 + 36 = 99 (one past the last static entry).
+    try std.testing.expectError(
+        error.InvalidIndex,
+        processInstruction(&[_]u8{ 0xff, 0x24, 0x00 }, &t, &scratch),
+    );
+}
+
+test "processInstruction: static name index 2^64-1 returns InvalidIndex (#2)" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 512);
+    var scratch: [512]u8 = undefined;
+
+    var buf: [16]u8 = undefined;
+    const n = try int.encode(&buf, 6, std.math.maxInt(u64));
+    buf[0] |= 0xc0; // 1 T=1
+    buf[n] = 0x00; // empty value
+    try std.testing.expectError(error.InvalidIndex, processInstruction(buf[0 .. n + 1], &t, &scratch));
+}
+
+test "processInstruction: literal name length 2^64-1 returns Incomplete (#2)" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 512);
+    var scratch: [512]u8 = undefined;
+
+    // Insert With Literal Name, H=0, name length 2^64-1: pos + name_raw_len overflowed.
+    var buf: [16]u8 = undefined;
+    const n = try int.encode(&buf, 5, std.math.maxInt(u64));
+    buf[0] |= 0x40;
+    try std.testing.expectError(error.Incomplete, processInstruction(buf[0..n], &t, &scratch));
+}
+
+test "processInstruction: capacity 2^64-1 returns TableError (#2)" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 512);
+    var scratch: [512]u8 = undefined;
+
+    // Set Dynamic Table Capacity with a value that does not fit in usize on
+    // 32-bit targets and exceeds max_capacity everywhere.
+    var buf: [16]u8 = undefined;
+    const n = try int.encode(&buf, 5, std.math.maxInt(u64));
+    buf[0] |= 0x20;
+    try std.testing.expectError(error.TableError, processInstruction(buf[0..n], &t, &scratch));
 }

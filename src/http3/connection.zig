@@ -72,6 +72,18 @@ pub const Error = error{
     ShutdownError,
 };
 
+/// End offset of a frame payload that starts at `payload_start` in a buffer of
+/// `buf_len` bytes, or null if the payload extends past the end of the buffer.
+///
+/// `payload_len` comes off the wire (up to 2^62-1), so it is compared against
+/// the remaining bytes before being cast to usize or added; on 32-bit targets
+/// a direct @intCast would panic.
+fn payloadEnd(buf_len: usize, payload_start: usize, payload_len: u64) ?usize {
+    if (payload_start > buf_len) return null;
+    if (payload_len > buf_len - payload_start) return null;
+    return payload_start + @as(usize, @intCast(payload_len));
+}
+
 // ----------------------------------------------------------------------------
 // Connection
 // ----------------------------------------------------------------------------
@@ -145,9 +157,8 @@ pub fn Connection(comptime cfg: Config) type {
             while (pos < buf.len) {
                 const hdr = frame.parseHeader(buf[pos..]) catch break;
                 const payload_start = pos + hdr.header_len;
-                const payload_len: usize = @intCast(hdr.payload_len);
-                const payload_end = payload_start + payload_len;
-                if (payload_end > buf.len) break; // incomplete payload
+                const payload_end = payloadEnd(buf.len, payload_start, hdr.payload_len) orelse
+                    break; // incomplete payload
                 try self.handleControlFrame(hdr.frame_type, buf[payload_start..payload_end]);
                 pos = payload_end;
             }
@@ -213,9 +224,8 @@ pub fn Connection(comptime cfg: Config) type {
             const hdr = frame.parseHeader(in_buf) catch return error.Incomplete;
             if (hdr.frame_type != frame.FrameType.headers) return error.UnexpectedFrame;
             const header_block_start = hdr.header_len;
-            const header_block_len: usize = @intCast(hdr.payload_len);
-            const header_block_end = header_block_start + header_block_len;
-            if (header_block_end > in_buf.len) return error.Incomplete;
+            const header_block_end = payloadEnd(in_buf.len, header_block_start, hdr.payload_len) orelse
+                return error.Incomplete;
 
             // -- 2. QPACK-decode the header block (static-only) ---------------
             const field_count = qpack_dec.decode(
@@ -256,9 +266,7 @@ pub fn Connection(comptime cfg: Config) type {
                 const data_hdr = frame.parseHeader(in_buf[body_pos..]) catch break;
                 if (data_hdr.frame_type != frame.FrameType.data) break;
                 const data_start = body_pos + data_hdr.header_len;
-                const data_len: usize = @intCast(data_hdr.payload_len);
-                const data_end = data_start + data_len;
-                if (data_end > in_buf.len) break;
+                const data_end = payloadEnd(in_buf.len, data_start, data_hdr.payload_len) orelse break;
                 req.body = in_buf[data_start..data_end]; // last DATA frame wins
                 body_pos = data_end;
             }
@@ -816,4 +824,24 @@ test "Connection.initiateShutdown: writes GOAWAY, transitions to draining" {
 
     conn.requestFinished();
     try std_.testing.expect(conn.isClosed());
+}
+
+// ---- Regression tests: frame lengths (#2) ----------------------------------
+
+test "Connection.processRequest: HEADERS length beyond input returns Incomplete (#2)" {
+    // HEADERS frame claiming a 2^62-1 byte payload. The length used to be
+    // @intCast to usize before being compared, which panics on 32-bit targets.
+    var conn: DefaultConn = .{};
+    var in_buf: [16]u8 = undefined;
+    const n = try frame.writeHeader(&in_buf, frame.FrameType.headers, (1 << 62) - 1);
+    var out_buf: [512]u8 = undefined;
+    try std.testing.expectError(error.Incomplete, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
+}
+
+test "Connection.processControlBytes: frame length beyond input is left unconsumed (#2)" {
+    var conn: DefaultConn = .{};
+    var buf: [16]u8 = undefined;
+    const n = try frame.writeHeader(&buf, frame.FrameType.settings, (1 << 62) - 1);
+    try std.testing.expectEqual(@as(usize, 0), try conn.processControlBytes(buf[0..n]));
+    try std.testing.expect(!conn.peer_settings_received);
 }
