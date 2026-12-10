@@ -22,6 +22,7 @@ const stream_mod = @import("stream.zig");
 const push_mod = @import("push.zig");
 const shutdown_mod = @import("shutdown.zig");
 const varint = @import("varint.zig");
+const error_code = @import("error_code.zig");
 
 const qpack = @import("qpack");
 const qpack_enc = qpack.encoder;
@@ -36,6 +37,7 @@ const PushPromise = server_types.PushPromise;
 
 const Settings = settings_mod.Settings;
 const Shutdown = shutdown_mod.Shutdown;
+const H3Error = error_code.H3Error;
 
 // ----------------------------------------------------------------------------
 // Config and Error
@@ -62,7 +64,8 @@ pub const Error = error{
     BufferTooSmall,
     /// A varint value is out of range.
     Overflow,
-    /// Expected a different frame type.
+    /// Expected a different frame type. On the control stream: a frame type
+    /// that is not allowed there (H3_FRAME_UNEXPECTED).
     UnexpectedFrame,
     /// QPACK decoding of request headers failed.
     InvalidHeaders,
@@ -70,17 +73,49 @@ pub const Error = error{
     /// can hold (MAX_HEADERS). The caller may respond 431 (Request Header
     /// Fields Too Large) or reset the stream — RFC 9114 §4.2.2.
     TooManyHeaders,
-    /// Peer sent SETTINGS twice on the control stream.
+    /// Peer sent SETTINGS twice on the control stream (H3_FRAME_UNEXPECTED).
     DuplicateSettings,
-    /// Non-SETTINGS frame arrived before the peer's first SETTINGS frame.
+    /// Non-SETTINGS frame arrived before the peer's first SETTINGS frame
+    /// (H3_MISSING_SETTINGS).
     MissingSettings,
-    /// A settings payload or frame payload was malformed.
+    /// A frame payload was malformed: truncated, or with trailing bytes
+    /// (H3_FRAME_ERROR).
     InvalidFrame,
+    /// A SETTINGS frame repeated an identifier or used one reserved from
+    /// HTTP/2 (H3_SETTINGS_ERROR).
+    InvalidSettings,
+    /// A push ID or stream ID broke an ordering or range rule: a decreasing
+    /// MAX_PUSH_ID, an increasing GOAWAY ID, or a CANCEL_PUSH for a push ID
+    /// never promised (H3_ID_ERROR).
+    InvalidId,
     /// The client has not issued MAX_PUSH_ID or the push ID limit is exhausted.
     PushNotAllowed,
     /// Shutdown state machine rejected the operation.
     ShutdownError,
 };
+
+/// Errors `processControlBytes` can return. Every one is a connection error:
+/// the transport closes the connection with `controlErrorCode(err)`.
+pub const ControlError = error{
+    MissingSettings,
+    DuplicateSettings,
+    UnexpectedFrame,
+    InvalidFrame,
+    InvalidSettings,
+    InvalidId,
+};
+
+/// The HTTP/3 error code to close the connection with after
+/// `processControlBytes` returns `err` — RFC 9114 §6.2.1, §7.
+pub fn controlErrorCode(err: ControlError) H3Error {
+    return switch (err) {
+        error.MissingSettings => .missing_settings,
+        error.DuplicateSettings, error.UnexpectedFrame => .frame_unexpected,
+        error.InvalidFrame => .frame_error,
+        error.InvalidSettings => .settings_error,
+        error.InvalidId => .id_error,
+    };
+}
 
 /// End offset of a frame payload that starts at `payload_start` in a buffer of
 /// `buf_len` bytes, or null if the payload extends past the end of the buffer.
@@ -128,6 +163,9 @@ pub fn Connection(comptime cfg: Config) type {
         /// Highest push ID allowed by the client's MAX_PUSH_ID frame.
         /// null = client has not sent MAX_PUSH_ID; no pushes permitted.
         max_push_id: ?u64 = null,
+        /// ID carried by the last GOAWAY received from the peer (a push ID,
+        /// since the peer is a client). null = no GOAWAY received.
+        peer_goaway_id: ?u64 = null,
 
         // ---- Per-request decode scratch -------------------------------------
         // Reused across requests (single-threaded model).
@@ -167,11 +205,16 @@ pub fn Connection(comptime cfg: Config) type {
         /// Processes as many complete frames as possible; stops silently at an
         /// incomplete frame (streaming: caller retains unconsumed bytes).
         ///
-        /// Returns the number of bytes consumed.
-        pub fn processControlBytes(self: *Self, buf: []const u8) Error!usize {
+        /// A frame type that is never allowed here is rejected as soon as its
+        /// header arrives, without waiting for (or buffering) its payload.
+        ///
+        /// Returns the number of bytes consumed. Any error is a connection
+        /// error; close with `controlErrorCode(err)`.
+        pub fn processControlBytes(self: *Self, buf: []const u8) ControlError!usize {
             var pos: usize = 0;
             while (pos < buf.len) {
                 const hdr = frame.parseHeader(buf[pos..]) catch break;
+                try self.checkControlFrameType(hdr.frame_type);
                 const payload_start = pos + hdr.header_len;
                 const payload_end = payloadEnd(buf.len, payload_start, hdr.payload_len) orelse
                     break; // incomplete payload
@@ -181,36 +224,71 @@ pub fn Connection(comptime cfg: Config) type {
             return pos;
         }
 
-        fn handleControlFrame(self: *Self, frame_type: u64, payload: []const u8) Error!void {
-            // Per RFC 9114 §6.2.1, the first frame on the control stream MUST be SETTINGS.
-            if (!self.peer_settings_received and frame_type != frame.FrameType.settings)
-                return error.MissingSettings;
+        /// Reject frame types that may not appear at this point of the peer's
+        /// control stream. Needs only the frame type, not the payload.
+        fn checkControlFrameType(self: *const Self, frame_type: u64) ControlError!void {
+            // The first frame MUST be SETTINGS — RFC 9114 §6.2.1.
+            if (!self.peer_settings_received) {
+                if (frame_type != frame.FrameType.settings) return error.MissingSettings;
+                return;
+            }
+            switch (frame_type) {
+                // SETTINGS is sent exactly once — §7.2.4.
+                frame.FrameType.settings => return error.DuplicateSettings,
+                // DATA, HEADERS and PUSH_PROMISE belong on request and push
+                // streams — §7.2.1, §7.2.2, §7.2.5.
+                frame.FrameType.data,
+                frame.FrameType.headers,
+                frame.FrameType.push_promise,
+                => return error.UnexpectedFrame,
+                else => {
+                    // Frame types reserved from HTTP/2 — §7.2.8.
+                    if (frame.FrameType.isReservedHttp2(frame_type)) return error.UnexpectedFrame;
+                },
+            }
+        }
 
+        fn handleControlFrame(self: *Self, frame_type: u64, payload: []const u8) ControlError!void {
+            // checkControlFrameType has already run for this frame.
             switch (frame_type) {
                 frame.FrameType.settings => {
-                    if (self.peer_settings_received) return error.DuplicateSettings;
-                    self.peer_settings = settings_mod.decodePayload(payload) catch
-                        return error.InvalidFrame;
+                    self.peer_settings = settings_mod.decodePayload(payload) catch |err| return switch (err) {
+                        // Payload ends inside a pair — §7.1.
+                        error.Incomplete => error.InvalidFrame,
+                        // Duplicate or HTTP/2-reserved identifier — §7.2.4, §7.2.4.1.
+                        error.DuplicateSetting, error.ReservedSetting => error.InvalidSettings,
+                    };
                     self.peer_settings_received = true;
                 },
                 frame.FrameType.goaway => {
-                    _ = frame.parseGoaway(payload) catch return error.InvalidFrame;
-                    // Peer is shutting down. Future work: reject new requests.
+                    // From a client, GOAWAY carries a push ID — RFC 9114 §5.2.
+                    const id = frame.parseGoaway(payload) catch return error.InvalidFrame;
+                    // The ID MUST NOT increase across GOAWAY frames — §5.2.
+                    if (self.peer_goaway_id) |prev| {
+                        if (id > prev) return error.InvalidId;
+                    }
+                    self.peer_goaway_id = id;
+                    // Peer is shutting down. Future work: stop pushing above `id`.
                 },
                 frame.FrameType.max_push_id => {
                     const push_id = frame.parseMaxPushId(payload) catch return error.InvalidFrame;
-                    // MAX_PUSH_ID is only valid if it does not decrease — RFC 9114 §7.2.7.
-                    if (self.max_push_id == null or push_id >= self.max_push_id.?) {
-                        self.max_push_id = push_id;
+                    // MAX_PUSH_ID cannot be reduced — RFC 9114 §7.2.7.
+                    if (self.max_push_id) |prev| {
+                        if (push_id < prev) return error.InvalidId;
                     }
+                    self.max_push_id = push_id;
                 },
                 frame.FrameType.cancel_push => {
-                    _ = frame.parseCancelPush(payload) catch return error.InvalidFrame;
+                    const push_id = frame.parseCancelPush(payload) catch return error.InvalidFrame;
+                    // A server receiving CANCEL_PUSH for a push ID it has not
+                    // promised is H3_ID_ERROR — RFC 9114 §7.2.3. Every ID
+                    // below next_push_id has been allocated for a PUSH_PROMISE.
+                    if (push_id >= self.next_push_id) return error.InvalidId;
                     // Future work: cancel the identified push stream.
                 },
                 else => {
-                    // Unknown frame types on the control stream MUST be ignored
-                    // unless they are reserved critical types — RFC 9114 §7.2.8.
+                    // Unknown frame types (including GREASE) MUST be ignored
+                    // — RFC 9114 §7.2.8, §9.
                 },
             }
         }
@@ -526,6 +604,207 @@ test "Connection.processControlBytes: duplicate SETTINGS returns error" {
     pos += try settings_mod.encodeFrame(.{}, buf[0..]);
     pos += try settings_mod.encodeFrame(.{}, buf[pos..]);
     try std_.testing.expectError(error.DuplicateSettings, conn.processControlBytes(buf[0..pos]));
+}
+
+// -- control-stream validation: misbehaving peers (RFC 9114 §6.2.1, §7) -------
+
+/// Builds the bytes a peer writes on its control stream (after the stream type).
+const ControlWire = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn settings(self: *ControlWire, s: Settings) !void {
+        self.len += try settings_mod.encodeFrame(s, self.buf[self.len..]);
+    }
+
+    /// A frame with an arbitrary type and payload.
+    fn raw(self: *ControlWire, frame_type: u64, payload: []const u8) !void {
+        self.len += try frame.writeHeader(self.buf[self.len..], frame_type, payload.len);
+        @memcpy(self.buf[self.len .. self.len + payload.len], payload);
+        self.len += payload.len;
+    }
+
+    fn bytes(self: *const ControlWire) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Feed `wire` to a fresh connection and expect `expected`, which must map to
+/// connection error `code`.
+fn expectControlError(wire: *const ControlWire, expected: ControlError, code: H3Error) !void {
+    var conn: DefaultConn = .{};
+    try std.testing.expectError(expected, conn.processControlBytes(wire.bytes()));
+    try std.testing.expectEqual(code, controlErrorCode(expected));
+}
+
+test "control stream: first frame not SETTINGS is H3_MISSING_SETTINGS" {
+    // A frame type that is forbidden anyway still reports the missing SETTINGS.
+    for ([_]u64{ frame.FrameType.goaway, frame.FrameType.data, 0x21 }) |t| {
+        var w: ControlWire = .{};
+        try w.raw(t, &.{0});
+        try expectControlError(&w, error.MissingSettings, .missing_settings);
+    }
+}
+
+test "control stream: second SETTINGS is H3_FRAME_UNEXPECTED" {
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.settings(.{ .qpack_max_table_capacity = 4096 });
+    try expectControlError(&w, error.DuplicateSettings, .frame_unexpected);
+}
+
+test "control stream: DATA, HEADERS, PUSH_PROMISE are H3_FRAME_UNEXPECTED (§7.2.1, §7.2.2, §7.2.5)" {
+    const types = [_]u64{ frame.FrameType.data, frame.FrameType.headers, frame.FrameType.push_promise };
+    for (types) |t| {
+        var w: ControlWire = .{};
+        try w.settings(.{});
+        try w.raw(t, &.{ 0x00, 0x00 });
+        try expectControlError(&w, error.UnexpectedFrame, .frame_unexpected);
+    }
+}
+
+test "control stream: HTTP/2 frame types 0x02, 0x06, 0x08, 0x09 are H3_FRAME_UNEXPECTED (§7.2.8)" {
+    for ([_]u64{ 0x02, 0x06, 0x08, 0x09 }) |t| {
+        var w: ControlWire = .{};
+        try w.settings(.{});
+        try w.raw(t, &.{0x00});
+        try expectControlError(&w, error.UnexpectedFrame, .frame_unexpected);
+    }
+}
+
+test "control stream: forbidden frame is rejected from its header alone" {
+    // DATA claiming a 1 MiB payload, none of which has arrived. Waiting for
+    // the payload would make the caller buffer it.
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    w.len += try frame.writeHeader(w.buf[w.len..], frame.FrameType.data, 1 << 20);
+    try expectControlError(&w, error.UnexpectedFrame, .frame_unexpected);
+}
+
+test "control stream: unknown and GREASE frame types are still ignored" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(0x21, &.{ 1, 2, 3 }); // GREASE: 0x1f * 0 + 0x21
+    try w.raw(0x40, &.{}); // unassigned
+    try w.raw(frame.FrameType.max_push_id, &.{7});
+    try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    try std.testing.expectEqual(@as(?u64, 7), conn.max_push_id);
+}
+
+test "control stream: decreasing MAX_PUSH_ID is H3_ID_ERROR (§7.2.7)" {
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.max_push_id, &.{10});
+    try w.raw(frame.FrameType.max_push_id, &.{10}); // equal: allowed
+    try w.raw(frame.FrameType.max_push_id, &.{9});
+    try expectControlError(&w, error.InvalidId, .id_error);
+}
+
+test "control stream: decreasing MAX_PUSH_ID does not lower the limit" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.max_push_id, &.{10});
+    _ = try conn.processControlBytes(w.bytes());
+
+    var w2: ControlWire = .{};
+    try w2.raw(frame.FrameType.max_push_id, &.{3});
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(w2.bytes()));
+    try std.testing.expectEqual(@as(?u64, 10), conn.max_push_id);
+}
+
+test "control stream: increasing GOAWAY ID is H3_ID_ERROR (§5.2)" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.goaway, &.{8});
+    try w.raw(frame.FrameType.goaway, &.{8}); // equal: allowed
+    try w.raw(frame.FrameType.goaway, &.{4}); // decreasing: allowed
+    try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    try std.testing.expectEqual(@as(?u64, 4), conn.peer_goaway_id);
+
+    try w.raw(frame.FrameType.goaway, &.{5});
+    try expectControlError(&w, error.InvalidId, .id_error);
+}
+
+test "control stream: CANCEL_PUSH for an unpromised push ID is H3_ID_ERROR (§7.2.3)" {
+    // No push has been promised yet.
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.max_push_id, &.{10});
+    try w.raw(frame.FrameType.cancel_push, &.{0});
+    try expectControlError(&w, error.InvalidId, .id_error);
+
+    // Push ID 0 promised; cancelling it is fine, cancelling 1 is not.
+    var conn: DefaultConn = .{};
+    var setup: ControlWire = .{};
+    try setup.settings(.{});
+    try setup.raw(frame.FrameType.max_push_id, &.{10});
+    _ = try conn.processControlBytes(setup.bytes());
+    try std.testing.expectEqual(@as(u64, 0), try conn.allocatePushId());
+
+    var ok: ControlWire = .{};
+    try ok.raw(frame.FrameType.cancel_push, &.{0});
+    try std.testing.expectEqual(ok.len, try conn.processControlBytes(ok.bytes()));
+
+    var bad: ControlWire = .{};
+    try bad.raw(frame.FrameType.cancel_push, &.{1});
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(bad.bytes()));
+}
+
+test "control stream: single-varint payload with trailing bytes is H3_FRAME_ERROR (§7.1)" {
+    const types = [_]u64{ frame.FrameType.goaway, frame.FrameType.cancel_push, frame.FrameType.max_push_id };
+    for (types) |t| {
+        var w: ControlWire = .{};
+        try w.settings(.{});
+        try w.raw(t, &.{ 0x00, 0x00 });
+        try expectControlError(&w, error.InvalidFrame, .frame_error);
+    }
+}
+
+test "control stream: empty single-varint payload is H3_FRAME_ERROR (§7.1)" {
+    const types = [_]u64{ frame.FrameType.goaway, frame.FrameType.cancel_push, frame.FrameType.max_push_id };
+    for (types) |t| {
+        var w: ControlWire = .{};
+        try w.settings(.{});
+        try w.raw(t, &.{});
+        try expectControlError(&w, error.InvalidFrame, .frame_error);
+    }
+}
+
+test "control stream: HTTP/2 setting identifiers are H3_SETTINGS_ERROR (§7.2.4.1)" {
+    for ([_]u8{ 0x00, 0x02, 0x03, 0x04, 0x05 }) |id| {
+        var w: ControlWire = .{};
+        try w.raw(frame.FrameType.settings, &.{ id, 0x01 });
+        try expectControlError(&w, error.InvalidSettings, .settings_error);
+    }
+}
+
+test "control stream: duplicate setting identifier is H3_SETTINGS_ERROR (§7.2.4)" {
+    const id: u8 = @intCast(settings_mod.SettingId.qpack_blocked_streams);
+    var w: ControlWire = .{};
+    try w.raw(frame.FrameType.settings, &.{ id, 0x01, id, 0x02 });
+    try expectControlError(&w, error.InvalidSettings, .settings_error);
+}
+
+test "control stream: truncated SETTINGS payload is H3_FRAME_ERROR (§7.1)" {
+    const id: u8 = @intCast(settings_mod.SettingId.max_field_section_size);
+    var w: ControlWire = .{};
+    try w.raw(frame.FrameType.settings, &.{id}); // identifier, no value
+    try expectControlError(&w, error.InvalidFrame, .frame_error);
+}
+
+test "controlErrorCode: every control error maps to its RFC 9114 code" {
+    const cases = [_]struct { err: ControlError, code: H3Error }{
+        .{ .err = error.MissingSettings, .code = .missing_settings },
+        .{ .err = error.DuplicateSettings, .code = .frame_unexpected },
+        .{ .err = error.UnexpectedFrame, .code = .frame_unexpected },
+        .{ .err = error.InvalidFrame, .code = .frame_error },
+        .{ .err = error.InvalidSettings, .code = .settings_error },
+        .{ .err = error.InvalidId, .code = .id_error },
+    };
+    for (cases) |c| try std.testing.expectEqual(c.code, controlErrorCode(c.err));
 }
 
 // -- helpers for request-processing tests ------------------------------------
