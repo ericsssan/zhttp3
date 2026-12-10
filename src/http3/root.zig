@@ -17,3 +17,7 @@ pub const StreamType = stream.StreamType;
 pub const Shutdown = shutdown.Shutdown;
 pub const ShutdownState = shutdown.ShutdownState;
 pub const Connection = connection.Connection;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

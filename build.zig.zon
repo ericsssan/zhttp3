@@ -2,6 +2,7 @@
     .name = .zhttp3,
     .fingerprint = 0x95735c2f44357a9a,
     .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         // .zquic = .{ .url = "...", .hash = "..." },
     },

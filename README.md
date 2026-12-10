@@ -86,7 +86,7 @@ exe.root_module.addImport("http3", b.dependency("zhttp3", .{}).module("http3"));
 
 ## Development
 
-Requirements: Zig master (`0.16.0-dev` or later).
+Requirements: Zig 0.17.0 or later.
 
 ```sh
 git clone https://github.com/ericsssan/zhttp3.git
