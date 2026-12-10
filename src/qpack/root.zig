@@ -16,4 +16,6 @@ pub const DynamicTable = dynamic_table.DynamicTable;
 
 test {
     @import("std").testing.refAllDecls(@This());
+    // Fuzz and corpus tests for all QPACK parsers.
+    _ = @import("fuzz.zig");
 }
