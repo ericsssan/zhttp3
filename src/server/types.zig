@@ -14,7 +14,10 @@ pub const Headers = struct {
     fields: [MAX_HEADERS]HeaderField = undefined,
     len: usize = 0,
 
-    pub fn add(self: *Headers, name: []const u8, value: []const u8) void {
+    /// Append a header field. Returns error.TooManyHeaders, leaving the list
+    /// unchanged, if it already holds MAX_HEADERS fields.
+    pub fn add(self: *Headers, name: []const u8, value: []const u8) error{TooManyHeaders}!void {
+        if (self.len >= MAX_HEADERS) return error.TooManyHeaders;
         self.fields[self.len] = .{ .name = name, .value = value };
         self.len += 1;
     }
@@ -59,9 +62,10 @@ pub const Response = struct {
     push_count: usize = 0,
 
     /// Enqueue a server push promise. Returns a pointer to the new slot so
-    /// the handler can add headers to it. Asserts push_count < MAX_PUSH_PROMISES.
-    pub fn addPush(self: *Response, method: []const u8, path: []const u8) *PushPromise {
-        std.debug.assert(self.push_count < MAX_PUSH_PROMISES);
+    /// the handler can add headers to it, or error.TooManyPushes if
+    /// MAX_PUSH_PROMISES are already queued.
+    pub fn addPush(self: *Response, method: []const u8, path: []const u8) error{TooManyPushes}!*PushPromise {
+        if (self.push_count >= MAX_PUSH_PROMISES) return error.TooManyPushes;
         const p = &self.push_promises[self.push_count];
         self.push_count += 1;
         p.* = .{ .method = method, .path = path, .headers = .{} };
@@ -90,8 +94,8 @@ const std = @import("std");
 test "Headers: add and get" {
     const std_ = @import("std");
     var h: Headers = .{};
-    h.add("content-type", "application/json");
-    h.add("x-request-id", "abc-123");
+    try h.add("content-type", "application/json");
+    try h.add("x-request-id", "abc-123");
 
     try std_.testing.expectEqualStrings("application/json", h.get("content-type").?);
     try std_.testing.expectEqualStrings("abc-123", h.get("x-request-id").?);
@@ -101,8 +105,8 @@ test "Headers: add and get" {
 test "Headers: items slice" {
     const std_ = @import("std");
     var h: Headers = .{};
-    h.add("a", "1");
-    h.add("b", "2");
+    try h.add("a", "1");
+    try h.add("b", "2");
 
     const s = h.items();
     try std_.testing.expectEqual(@as(usize, 2), s.len);
@@ -122,7 +126,7 @@ test "Response: default values" {
 test "Response.addPush: enqueues a push promise" {
     const std_ = @import("std");
     var res: Response = .{};
-    _ = res.addPush("GET", "/style.css");
+    _ = try res.addPush("GET", "/style.css");
     try std_.testing.expectEqual(@as(usize, 1), res.push_count);
     try std_.testing.expectEqualStrings("GET", res.pushes()[0].method);
     try std_.testing.expectEqualStrings("/style.css", res.pushes()[0].path);
@@ -131,17 +135,53 @@ test "Response.addPush: enqueues a push promise" {
 test "Response.addPush: returned pointer allows header mutation" {
     const std_ = @import("std");
     var res: Response = .{};
-    const p = res.addPush("GET", "/app.js");
-    p.headers.add("cache-control", "max-age=3600");
+    const p = try res.addPush("GET", "/app.js");
+    try p.headers.add("cache-control", "max-age=3600");
     try std_.testing.expectEqualStrings("max-age=3600", res.pushes()[0].headers.get("cache-control").?);
 }
 
 test "Response.addPush: multiple pushes" {
     const std_ = @import("std");
     var res: Response = .{};
-    _ = res.addPush("GET", "/a.css");
-    _ = res.addPush("GET", "/b.js");
-    _ = res.addPush("GET", "/c.woff2");
+    _ = try res.addPush("GET", "/a.css");
+    _ = try res.addPush("GET", "/b.js");
+    _ = try res.addPush("GET", "/c.woff2");
     try std_.testing.expectEqual(@as(usize, 3), res.push_count);
     try std_.testing.expectEqualStrings("/b.js", res.pushes()[1].path);
+}
+
+// ---- Regression tests: fixed-capacity overflow (#4) ------------------------
+
+test "Headers.add: 65th header returns TooManyHeaders (#4)" {
+    const std_ = @import("std");
+    var h: Headers = .{};
+    for (0..MAX_HEADERS) |_| try h.add("x", "y");
+    try std_.testing.expectError(error.TooManyHeaders, h.add("one-too-many", "z"));
+    try std_.testing.expectEqual(@as(usize, MAX_HEADERS), h.len);
+    try std_.testing.expectEqual(@as(?[]const u8, null), h.get("one-too-many"));
+}
+
+test "Response: 65 response headers returns TooManyHeaders (#4)" {
+    const std_ = @import("std");
+    var res: Response = .{};
+    for (0..MAX_HEADERS) |_| try res.headers.add("x", "y");
+    try std_.testing.expectError(error.TooManyHeaders, res.headers.add("one-too-many", "z"));
+    try std_.testing.expectEqual(@as(usize, MAX_HEADERS), res.headers.items().len);
+}
+
+test "PushPromise: 65 push promise headers returns TooManyHeaders (#4)" {
+    const std_ = @import("std");
+    var res: Response = .{};
+    const p = try res.addPush("GET", "/a.css");
+    for (0..MAX_HEADERS) |_| try p.headers.add("x", "y");
+    try std_.testing.expectError(error.TooManyHeaders, p.headers.add("one-too-many", "z"));
+    try std_.testing.expectEqual(@as(usize, MAX_HEADERS), res.pushes()[0].headers.len);
+}
+
+test "Response.addPush: push beyond MAX_PUSH_PROMISES returns TooManyPushes (#4)" {
+    const std_ = @import("std");
+    var res: Response = .{};
+    for (0..MAX_PUSH_PROMISES) |_| _ = try res.addPush("GET", "/x");
+    try std_.testing.expectError(error.TooManyPushes, res.addPush("GET", "/one-too-many"));
+    try std_.testing.expectEqual(@as(usize, MAX_PUSH_PROMISES), res.pushes().len);
 }

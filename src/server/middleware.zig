@@ -63,13 +63,13 @@ const testing = @import("std").testing;
 
 // Logs that it ran by setting a header, then calls next.
 fn logMiddleware(req: *const Request, res: *Response, next: Handler) void {
-    res.headers.add("x-log", "ran");
+    res.headers.add("x-log", "ran") catch unreachable;
     next(req, res);
 }
 
 // Sets auth header, calls next.
 fn authMiddleware(req: *const Request, res: *Response, next: Handler) void {
-    res.headers.add("x-auth", "ok");
+    res.headers.add("x-auth", "ok") catch unreachable;
     next(req, res);
 }
 
