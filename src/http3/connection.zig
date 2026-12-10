@@ -328,7 +328,12 @@ pub fn Connection(comptime cfg: Config) type {
             enc_fields[enc_count] = .{ .name = ":status", .value = status_str };
             enc_count += 1;
 
+            // `len` is a public field a handler can set directly. Check it
+            // before items(), whose assert ReleaseFast would turn into an
+            // optimizer hint that drops the per-field bound below.
+            if (res.headers.len > server_types.MAX_HEADERS) return error.BufferTooSmall;
             for (res.headers.items()) |h| {
+                if (enc_count >= enc_fields.len) return error.BufferTooSmall;
                 enc_fields[enc_count] = .{ .name = h.name, .value = h.value };
                 enc_count += 1;
             }
@@ -389,7 +394,10 @@ pub fn Connection(comptime cfg: Config) type {
             enc_count += 1;
             enc_fields[enc_count] = .{ .name = ":path", .value = p.path };
             enc_count += 1;
+            // See processRequest: `len` is public, so check it before items().
+            if (p.headers.len > server_types.MAX_HEADERS) return error.BufferTooSmall;
             for (p.headers.items()) |h| {
+                if (enc_count >= enc_fields.len) return error.BufferTooSmall;
                 enc_fields[enc_count] = .{ .name = h.name, .value = h.value };
                 enc_count += 1;
             }
@@ -1016,6 +1024,33 @@ test "Connection.buildPushPromise: MAX_HEADERS push headers plus :method and :pa
     try std.testing.expectEqualStrings(":method", fields[0].name);
     try std.testing.expectEqualStrings(":path", fields[1].name);
     try std.testing.expectEqualStrings("x-h63", fields[fc - 1].name);
+}
+
+test "Connection.processRequest: Headers.len past MAX_HEADERS returns BufferTooSmall (#31)" {
+    // A handler that sets headers.len directly must not make the encoder
+    // scratch write past enc_fields.
+    const S = struct {
+        fn h(req: *const Request, res: *Response) void {
+            _ = req;
+            res.status = 200;
+            res.headers.add("x", "y") catch unreachable;
+            res.headers.len = server_types.MAX_HEADERS + 1;
+        }
+    };
+    var conn: DefaultConn = .{};
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [2048]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, conn.processRequest(in_buf[0..in_len], &out_buf, S.h));
+}
+
+test "Connection.buildPushPromise: Headers.len past MAX_HEADERS returns BufferTooSmall (#31)" {
+    var conn: DefaultConn = .{};
+    var p: PushPromise = .{ .method = "GET", .path = "/style.css", .headers = .{} };
+    try p.headers.add("x", "y");
+    p.headers.len = server_types.MAX_HEADERS + 1;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, conn.buildPushPromise(1, &p, &buf));
 }
 
 test "Connection.processRequest: HEADERS length beyond input returns Incomplete (#2)" {

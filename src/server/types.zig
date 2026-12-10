@@ -29,7 +29,10 @@ pub const Headers = struct {
         return null;
     }
 
+    /// The fields added so far. `len` must not exceed MAX_HEADERS; code that
+    /// takes a Headers from a handler should check it before calling this.
     pub fn items(self: *const Headers) []const HeaderField {
+        std.debug.assert(self.len <= MAX_HEADERS);
         return self.fields[0..self.len];
     }
 };
