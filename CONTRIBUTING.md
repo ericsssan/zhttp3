@@ -9,7 +9,7 @@ zhttp3 is early-stage software. Contributions are welcome.
 
 ## Development Setup
 
-Requirements: Zig master (`0.16.0-dev` or later).
+Requirements: Zig 0.17.0 or later.
 
 ```sh
 git clone https://github.com/ericsssan/zhttp3.git

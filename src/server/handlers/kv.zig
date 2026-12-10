@@ -26,7 +26,7 @@ const Slot = struct {
 };
 
 pub const KvStore = struct {
-    slots: [MAX_ENTRIES]Slot = [_]Slot{.{}} ** MAX_ENTRIES,
+    slots: [MAX_ENTRIES]Slot = @splat(.{}),
 
     pub fn get(self: *const KvStore, key: []const u8) ?[]const u8 {
         for (&self.slots) |*s| {

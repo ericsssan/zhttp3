@@ -254,8 +254,8 @@ test "entry too large returns TableFull" {
     var t = DynamicTable.init(&data, &slots, 64);
 
     // 35-byte name alone makes entry_size > 64 - ... well: 35+0+32 = 67 > 64
-    const big_name = "a" ** 33; // 33 + 0 + 32 = 65 > 64
-    try std.testing.expectError(error.TableFull, t.insert(big_name, ""));
+    const big_name: [33]u8 = @splat('a'); // 33 + 0 + 32 = 65 > 64
+    try std.testing.expectError(error.TableFull, t.insert(&big_name, ""));
 }
 
 test "multiple inserts and evictions preserve data integrity" {
