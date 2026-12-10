@@ -12,6 +12,10 @@
 //   * "corpus: QPACK parsers survive mutated seeds" — a deterministic test
 //     that applies seeded random mutations to the same corpus, biased towards
 //     the multi-byte integers that caused #2. It runs in every CI build.
+//
+// Besides "no panic", parseAll checks that a dynamic name reference inserts
+// the referenced name (#3), and checks Required Insert Count decoding and
+// blocked-stream detection against an independent reference (#7).
 
 const std = @import("std");
 const decoder = @import("decoder.zig");
@@ -24,26 +28,28 @@ const Field = @import("types.zig").Field;
 
 /// Feed `input` to every QPACK parser: header blocks (with and without a
 /// dynamic table), encoder stream instructions, and the integer, string and
-/// Huffman primitives. Returns normally unless a parser panics.
+/// Huffman primitives. Returns normally unless a parser panics or one of the
+/// checks below fails.
 pub fn parseAll(input: []const u8) void {
     var fields: [16]Field = undefined;
     var strings: [256]u8 = undefined;
 
     // Header block, static table only.
-    _ = decoder.decode(input, &fields, &strings, null, 0) catch {};
+    _ = decoder.decode(input, &fields, &strings, null) catch {};
 
-    // Header block against a populated dynamic table.
+    // Header block against a dynamic table (max capacity 256, so MaxEntries
+    // = 8 and FullRange = 16) after 0, 4 and 20 inserts. 20 inserts wrap the
+    // Required Insert Count encoding past FullRange (#7).
     var dyn_data: [256]u8 = undefined;
     var dyn_slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&dyn_data, &dyn_slots, 256);
-    for ([_][2][]const u8{
-        .{ ":authority", "www.example.com" },
-        .{ ":path", "/sample/path" },
-        .{ "custom-key", "custom-value" },
-        .{ "x", "" },
-    }) |e| dyn.insert(e[0], e[1]) catch unreachable;
-    _ = decoder.decode(input, &fields, &strings, &dyn, dyn.insert_count) catch {};
-    _ = decoder.decode(input, &fields, &strings, &dyn, 0) catch {};
+    var names: [20][4]u8 = undefined;
+    for (0..20) |i| {
+        if (i == 0 or i == 4) checkHeaderBlock(input, &dyn, &fields, &strings);
+        const name = std.fmt.bufPrint(&names[i], "h{d}", .{i}) catch unreachable;
+        dyn.insert(name, "v") catch unreachable;
+    }
+    checkHeaderBlock(input, &dyn, &fields, &strings);
 
     // Encoder stream: apply instructions until one fails or input runs out,
     // then decode the input as a header block against the resulting table.
@@ -81,7 +87,7 @@ pub fn parseAll(input: []const u8) void {
                 @panic("processInstruction: wrong name for dynamic name reference");
         }
     }
-    _ = decoder.decode(input, &fields, &strings, &table, table.insert_count) catch {};
+    checkHeaderBlock(input, &table, &fields, &strings);
 
     // Primitives.
     inline for (1..9) |prefix| {
@@ -95,8 +101,50 @@ pub fn parseAll(input: []const u8) void {
     _ = huffman.decode(input, &strings) catch {};
 }
 
+/// Decode `input` as a header block against `dyn` and check the Required
+/// Insert Count handling (RFC 9204 §4.5.1.1, §2.1.2) against `expectedRic`.
+fn checkHeaderBlock(input: []const u8, dyn: *const DynamicTable, fields: []Field, strings: []u8) void {
+    const result = decoder.decode(input, fields, strings, dyn);
+
+    const encoded = (int.decode(input, 8) catch return).value;
+    const expected = expectedRic(encoded, dyn.max_capacity, dyn.insert_count);
+    if (decoder.decodeRequiredInsertCount(encoded, dyn.max_capacity, dyn.insert_count)) |ric| {
+        if (expected == null or expected.? != ric) @panic("decodeRequiredInsertCount: wrong value");
+    } else |_| {
+        if (expected != null) @panic("decodeRequiredInsertCount: rejected a valid encoding");
+    }
+
+    if (result) |_| {
+        // Decoding can only succeed once all required inserts have arrived.
+        if (expected) |ric| if (ric > dyn.insert_count) @panic("decode: blocked stream decoded");
+    } else |err| switch (err) {
+        error.BlockedStream => {
+            const ric = expected orelse @panic("decode: invalid RIC reported as blocked");
+            if (ric <= dyn.insert_count) @panic("decode: unblocked stream reported as blocked");
+        },
+        else => {},
+    }
+}
+
+/// Independent reference for the Required Insert Count: the unique value
+/// R ≥ 1 with R ≡ encoded - 1 (mod FullRange) in the window
+/// (TotalNumberOfInserts + MaxEntries - FullRange, TotalNumberOfInserts + MaxEntries],
+/// or null if there is none or `encoded` is out of range. 0 encodes 0.
+fn expectedRic(encoded: u64, max_capacity: usize, total_inserts: u64) ?u64 {
+    if (encoded == 0) return 0;
+    const max_entries: u128 = max_capacity / 32;
+    const full_range = 2 * max_entries;
+    if (encoded > full_range) return null;
+    const hi: u128 = total_inserts + max_entries;
+    const want = encoded - 1;
+    // Largest value ≤ hi that is ≡ want (mod full_range), if it is ≥ 1.
+    const below = (hi + full_range - want) % full_range;
+    if (below >= hi) return null;
+    return @intCast(hi - below);
+}
+
 /// Seed inputs: valid header blocks and encoder stream instructions, plus the
-/// inputs that crashed the parsers before #2 and #3 were fixed.
+/// inputs that crashed or misled the parsers before #2, #3 and #7 were fixed.
 const seeds = [_][]const u8{
     // Empty header block; indexed static :method GET; multi-byte static index.
     &.{ 0x00, 0x00 },
@@ -109,6 +157,15 @@ const seeds = [_][]const u8{
     // Dynamic references: indexed, post-base indexed, name ref, post-base name ref.
     &.{ 0x05, 0x00, 0x80, 0x10, 0x41, 0x01, 'v', 0x01, 0x01, 'w' },
     &.{ 0x04, 0x81, 0x80, 0x10 },
+    // RFC 9204 B.2 and B.4 header blocks.
+    &.{ 0x03, 0x81, 0x10, 0x11 },
+    &.{ 0x05, 0x00, 0x80, 0xc1, 0x81 },
+    // Required Insert Count 4 with 4 inserts; 20 (wrapped, encoded 5) with 20
+    // inserts; above the insert count (blocked); above FullRange (invalid).
+    &.{ 0x05, 0x00, 0x80, 0x81, 0x82, 0x83 },
+    &.{ 0x06, 0x00, 0x80 },
+    &.{ 0x09, 0x00, 0x80 },
+    &.{ 0x11, 0x00 },
     // RFC 9204 B.2 encoder stream: set capacity 220, two inserts with static
     // name reference, then an insert with dynamic name reference.
     &.{ 0x3f, 0xbd, 0x01, 0xc0, 0x0f, 'w', 'w', 'w', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 0xc1, 0x0c, '/', 's', 'a', 'm', 'p', 'l', 'e', '/', 'p', 'a', 't', 'h', 0x81, 0x01, 'x' },

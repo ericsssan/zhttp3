@@ -249,7 +249,6 @@ pub fn Connection(comptime cfg: Config) type {
                 &self.req_fields,
                 &self.req_strings,
                 null, // static-only
-                0,
             ) catch return error.InvalidHeaders;
 
             // -- 3. Build Request from decoded pseudo-headers + regular headers
@@ -615,7 +614,6 @@ fn parseResponseHeaders(
         out,
         strings,
         null,
-        0,
     );
 }
 
@@ -795,7 +793,7 @@ test "Connection.buildPushPromise: produces valid PUSH_PROMISE frame" {
     // Decode the QPACK header block and check :method + :path.
     var resp_fields: [8]QpackField = undefined;
     var resp_strings: [256]u8 = undefined;
-    const fc = try qpack_dec.decode(parsed.header_block, &resp_fields, &resp_strings, null, 0);
+    const fc = try qpack_dec.decode(parsed.header_block, &resp_fields, &resp_strings, null);
     var has_method = false;
     var has_path = false;
     for (resp_fields[0..fc]) |f| {
