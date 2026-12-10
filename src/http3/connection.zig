@@ -88,6 +88,9 @@ pub const Error = error{
     /// MAX_PUSH_ID, an increasing GOAWAY ID, or a CANCEL_PUSH for a push ID
     /// never promised (H3_ID_ERROR).
     InvalidId,
+    /// A SETTINGS frame announced a payload longer than
+    /// `max_settings_payload_len` (H3_EXCESSIVE_LOAD).
+    SettingsTooLarge,
     /// The client has not issued MAX_PUSH_ID or the push ID limit is exhausted.
     PushNotAllowed,
     /// Shutdown state machine rejected the operation.
@@ -103,7 +106,18 @@ pub const ControlError = error{
     InvalidFrame,
     InvalidSettings,
     InvalidId,
+    SettingsTooLarge,
 };
+
+/// Largest SETTINGS payload accepted from the peer. A SETTINGS frame must be
+/// held whole before it is decoded, so its size is bounded; a larger one is
+/// rejected from its header with H3_EXCESSIVE_LOAD. Each setting takes at most
+/// 16 bytes, so this allows over a thousand.
+pub const max_settings_payload_len: u64 = 16 * 1024;
+
+/// Largest GOAWAY, CANCEL_PUSH or MAX_PUSH_ID payload: one varint, at most 8
+/// bytes (RFC 9000 §16).
+const max_single_varint_payload_len: u64 = 8;
 
 /// The HTTP/3 error code to close the connection with after
 /// `processControlBytes` returns `err` — RFC 9114 §6.2.1, §7.
@@ -114,6 +128,7 @@ pub fn controlErrorCode(err: ControlError) H3Error {
         error.InvalidFrame => .frame_error,
         error.InvalidSettings => .settings_error,
         error.InvalidId => .id_error,
+        error.SettingsTooLarge => .excessive_load,
     };
 }
 
@@ -167,6 +182,13 @@ pub fn Connection(comptime cfg: Config) type {
         /// since the peer is a client). null = no GOAWAY received.
         peer_goaway_id: ?u64 = null,
 
+        // ---- Peer control stream --------------------------------------------
+
+        /// Payload bytes of an unknown control frame still to be skipped.
+        /// Unknown payloads are discarded as they arrive, so the caller never
+        /// has to buffer one whole.
+        control_skip_remaining: u64 = 0,
+
         // ---- Per-request decode scratch -------------------------------------
         // Reused across requests (single-threaded model).
 
@@ -205,36 +227,81 @@ pub fn Connection(comptime cfg: Config) type {
         /// Processes as many complete frames as possible; stops silently at an
         /// incomplete frame (streaming: caller retains unconsumed bytes).
         ///
-        /// A frame type that is never allowed here is rejected as soon as its
-        /// header arrives, without waiting for (or buffering) its payload.
+        /// Every frame header is checked before its payload is awaited: frame
+        /// types never allowed here, and known frames with an impossible
+        /// length, are rejected from the header alone. Known frames therefore
+        /// need at most `max_settings_payload_len` bytes buffered. Unknown
+        /// frames are skipped as their bytes arrive and count as consumed.
         ///
         /// Returns the number of bytes consumed. Any error is a connection
         /// error; close with `controlErrorCode(err)`.
         pub fn processControlBytes(self: *Self, buf: []const u8) ControlError!usize {
             var pos: usize = 0;
             while (pos < buf.len) {
+                // Discard the rest of an unknown frame's payload.
+                if (self.control_skip_remaining > 0) {
+                    pos += self.skipControlPayload(buf.len - pos);
+                    continue;
+                }
                 const hdr = frame.parseHeader(buf[pos..]) catch break;
-                try self.checkControlFrameType(hdr.frame_type);
+                try self.checkControlFrameHeader(hdr);
                 const payload_start = pos + hdr.header_len;
+                if (!isKnownControlFrame(hdr.frame_type)) {
+                    // Unknown or GREASE type: ignored — RFC 9114 §7.2.8, §9.
+                    pos = payload_start;
+                    self.control_skip_remaining = hdr.payload_len;
+                    continue;
+                }
                 const payload_end = payloadEnd(buf.len, payload_start, hdr.payload_len) orelse
-                    break; // incomplete payload
+                    break; // incomplete payload (bounded by checkControlFrameHeader)
                 try self.handleControlFrame(hdr.frame_type, buf[payload_start..payload_end]);
                 pos = payload_end;
             }
             return pos;
         }
 
-        /// Reject frame types that may not appear at this point of the peer's
-        /// control stream. Needs only the frame type, not the payload.
-        fn checkControlFrameType(self: *const Self, frame_type: u64) ControlError!void {
+        /// Skip up to `available` bytes of the unknown payload being
+        /// discarded. Returns the number of bytes skipped.
+        fn skipControlPayload(self: *Self, available: usize) usize {
+            const n: usize = @intCast(@min(self.control_skip_remaining, available));
+            self.control_skip_remaining -= n;
+            return n;
+        }
+
+        /// Frame types handled by `handleControlFrame`. Everything else that
+        /// passes `checkControlFrameHeader` is ignored.
+        fn isKnownControlFrame(frame_type: u64) bool {
+            return switch (frame_type) {
+                frame.FrameType.settings,
+                frame.FrameType.goaway,
+                frame.FrameType.max_push_id,
+                frame.FrameType.cancel_push,
+                => true,
+                else => false,
+            };
+        }
+
+        /// Reject a frame whose type may not appear at this point of the peer's
+        /// control stream, or whose length is impossible or too large for its
+        /// type. Needs only the frame header, not the payload.
+        fn checkControlFrameHeader(self: *const Self, hdr: frame.FrameHeader) ControlError!void {
             // The first frame MUST be SETTINGS — RFC 9114 §6.2.1.
-            if (!self.peer_settings_received) {
-                if (frame_type != frame.FrameType.settings) return error.MissingSettings;
-                return;
-            }
-            switch (frame_type) {
-                // SETTINGS is sent exactly once — §7.2.4.
-                frame.FrameType.settings => return error.DuplicateSettings,
+            if (!self.peer_settings_received and hdr.frame_type != frame.FrameType.settings)
+                return error.MissingSettings;
+            switch (hdr.frame_type) {
+                frame.FrameType.settings => {
+                    // SETTINGS is sent exactly once — §7.2.4.
+                    if (self.peer_settings_received) return error.DuplicateSettings;
+                    if (hdr.payload_len > max_settings_payload_len) return error.SettingsTooLarge;
+                },
+                // Exactly one varint: 1 to 8 bytes — §7.1, §7.2.3, §7.2.6, §7.2.7.
+                frame.FrameType.goaway,
+                frame.FrameType.max_push_id,
+                frame.FrameType.cancel_push,
+                => {
+                    if (hdr.payload_len == 0 or hdr.payload_len > max_single_varint_payload_len)
+                        return error.InvalidFrame;
+                },
                 // DATA, HEADERS and PUSH_PROMISE belong on request and push
                 // streams — §7.2.1, §7.2.2, §7.2.5.
                 frame.FrameType.data,
@@ -243,13 +310,13 @@ pub fn Connection(comptime cfg: Config) type {
                 => return error.UnexpectedFrame,
                 else => {
                     // Frame types reserved from HTTP/2 — §7.2.8.
-                    if (frame.FrameType.isReservedHttp2(frame_type)) return error.UnexpectedFrame;
+                    if (frame.FrameType.isReservedHttp2(hdr.frame_type)) return error.UnexpectedFrame;
                 },
             }
         }
 
         fn handleControlFrame(self: *Self, frame_type: u64, payload: []const u8) ControlError!void {
-            // checkControlFrameType has already run for this frame.
+            // checkControlFrameHeader has already run for this frame.
             switch (frame_type) {
                 frame.FrameType.settings => {
                     self.peer_settings = settings_mod.decodePayload(payload) catch |err| return switch (err) {
@@ -286,10 +353,8 @@ pub fn Connection(comptime cfg: Config) type {
                     if (push_id >= self.next_push_id) return error.InvalidId;
                     // Future work: cancel the identified push stream.
                 },
-                else => {
-                    // Unknown frame types (including GREASE) MUST be ignored
-                    // — RFC 9114 §7.2.8, §9.
-                },
+                // processControlBytes skips unknown frames (isKnownControlFrame).
+                else => unreachable,
             }
         }
 
@@ -692,6 +757,95 @@ test "control stream: unknown and GREASE frame types are still ignored" {
     try std.testing.expectEqual(@as(?u64, 7), conn.max_push_id);
 }
 
+const one_gib: u64 = 1 << 30;
+
+test "control stream: GOAWAY, MAX_PUSH_ID, CANCEL_PUSH announcing a huge payload are H3_FRAME_ERROR" {
+    const types = [_]u64{ frame.FrameType.goaway, frame.FrameType.max_push_id, frame.FrameType.cancel_push };
+    for (types) |t| {
+        // Header only: 1 GiB announced, none of it sent.
+        var w: ControlWire = .{};
+        try w.settings(.{});
+        w.len += try frame.writeHeader(w.buf[w.len..], t, one_gib);
+        try expectControlError(&w, error.InvalidFrame, .frame_error);
+
+        // 9 bytes: longer than any varint.
+        var w9: ControlWire = .{};
+        try w9.settings(.{});
+        try w9.raw(t, &.{ 0xc0, 0, 0, 0, 0, 0, 0, 1, 0 });
+        try expectControlError(&w9, error.InvalidFrame, .frame_error);
+    }
+}
+
+test "control stream: GOAWAY with an 8-byte varint payload is accepted" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.goaway, &.{ 0xc0, 0, 0, 0, 0, 0, 0, 4 });
+    try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    try std.testing.expectEqual(@as(?u64, 4), conn.peer_goaway_id);
+}
+
+test "control stream: SETTINGS announcing a huge payload is H3_EXCESSIVE_LOAD" {
+    var w: ControlWire = .{};
+    w.len += try frame.writeHeader(&w.buf, frame.FrameType.settings, one_gib);
+    try expectControlError(&w, error.SettingsTooLarge, .excessive_load);
+
+    // One byte over the cap.
+    var w1: ControlWire = .{};
+    w1.len += try frame.writeHeader(&w1.buf, frame.FrameType.settings, max_settings_payload_len + 1);
+    try expectControlError(&w1, error.SettingsTooLarge, .excessive_load);
+}
+
+test "control stream: SETTINGS at the size cap waits for its payload" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    w.len += try frame.writeHeader(&w.buf, frame.FrameType.settings, max_settings_payload_len);
+    try std.testing.expectEqual(@as(usize, 0), try conn.processControlBytes(w.bytes()));
+    try std.testing.expect(!conn.peer_settings_received);
+}
+
+test "control stream: unknown frame announcing a huge payload is skipped as it arrives" {
+    for ([_]u64{ 0x21, 0x40 }) |t| { // GREASE and unassigned
+        var conn: DefaultConn = .{};
+        var w: ControlWire = .{};
+        try w.settings(.{});
+        w.len += try frame.writeHeader(w.buf[w.len..], t, one_gib);
+        @memset(w.buf[w.len .. w.len + 100], 0xaa);
+        w.len += 100;
+        // Header and the 100 payload bytes present are all consumed.
+        try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+        try std.testing.expectEqual(one_gib - 100, conn.control_skip_remaining);
+
+        // Later chunks are consumed too, even ones that look like frames.
+        var chunk: [30]u8 = undefined;
+        for (0..10) |k| @memcpy(chunk[k * 3 ..][0..3], &[_]u8{ frame.FrameType.data, 0x01, 0x00 });
+        try std.testing.expectEqual(chunk.len, try conn.processControlBytes(&chunk));
+        try std.testing.expectEqual(one_gib - 100 - chunk.len, conn.control_skip_remaining);
+    }
+}
+
+test "control stream: frames after a skipped unknown frame are processed" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    var payload: [200]u8 = undefined;
+    @memset(&payload, 0x55);
+    try w.raw(0x21, &payload);
+    try w.raw(frame.FrameType.max_push_id, &.{7});
+    const all = w.bytes();
+
+    // Feed in 7-byte pieces, as a transport might; keep unconsumed bytes.
+    var fed: usize = 0;
+    var consumed: usize = 0;
+    while (fed < all.len) {
+        fed = @min(fed + 7, all.len);
+        consumed += try conn.processControlBytes(all[consumed..fed]);
+    }
+    try std.testing.expectEqual(all.len, consumed);
+    try std.testing.expectEqual(@as(u64, 0), conn.control_skip_remaining);
+    try std.testing.expectEqual(@as(?u64, 7), conn.max_push_id);
+}
+
 test "control stream: decreasing MAX_PUSH_ID is H3_ID_ERROR (§7.2.7)" {
     var w: ControlWire = .{};
     try w.settings(.{});
@@ -803,6 +957,7 @@ test "controlErrorCode: every control error maps to its RFC 9114 code" {
         .{ .err = error.InvalidFrame, .code = .frame_error },
         .{ .err = error.InvalidSettings, .code = .settings_error },
         .{ .err = error.InvalidId, .code = .id_error },
+        .{ .err = error.SettingsTooLarge, .code = .excessive_load },
     };
     for (cases) |c| try std.testing.expectEqual(c.code, controlErrorCode(c.err));
 }
@@ -1217,10 +1372,12 @@ test "Connection.processRequest: HEADERS length beyond input returns Incomplete 
     try std.testing.expectError(error.Incomplete, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
 }
 
-test "Connection.processControlBytes: frame length beyond input is left unconsumed (#2)" {
+test "Connection.processControlBytes: 2^62-1 frame length is rejected without overflow (#2)" {
+    // The length must not be cast to usize before it is checked (32-bit
+    // targets). A SETTINGS frame this large is now refused from its header.
     var conn: DefaultConn = .{};
     var buf: [16]u8 = undefined;
     const n = try frame.writeHeader(&buf, frame.FrameType.settings, (1 << 62) - 1);
-    try std.testing.expectEqual(@as(usize, 0), try conn.processControlBytes(buf[0..n]));
+    try std.testing.expectError(error.SettingsTooLarge, conn.processControlBytes(buf[0..n]));
     try std.testing.expect(!conn.peer_settings_received);
 }
