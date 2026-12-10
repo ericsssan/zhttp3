@@ -72,12 +72,9 @@ pub fn encode(
     const ric: u64 = if (max_dyn_abs) |abs| abs + 1 else 0;
     const delta_base: u64 = insert_count - ric; // S=0, always ≥ 0
 
-    // Encode RIC using the wraparound encoding (RFC 9204 §4.5.1).
-    const encoded_ric: u64 = if (ric == 0) 0 else blk: {
-        const max_entries: u64 = if (dyn) |d| @as(u64, d.max_capacity) / 32 else 0;
-        const full_range = if (max_entries > 0) 2 * max_entries else 256; // fallback
-        break :blk (ric - 1) % full_range + 1;
-    };
+    // Encode RIC using the wraparound encoding (RFC 9204 §4.5.1.1).
+    // ric > 0 implies dyn is set and holds an entry, so MaxEntries ≥ 1.
+    const encoded_ric: u64 = if (ric == 0) 0 else encodeRequiredInsertCount(ric, dyn.?.max_capacity);
 
     // Encode prefix into a small temp buffer (≤ 8 bytes is always sufficient).
     var prefix: [8]u8 = undefined;
@@ -96,6 +93,17 @@ pub fn encode(
     }
 
     return pos;
+}
+
+/// Encode a Required Insert Count for the header block prefix — RFC 9204
+/// §4.5.1.1. `max_table_capacity` is the peer decoder's
+/// SETTINGS_QPACK_MAX_TABLE_CAPACITY; it must allow at least one entry when
+/// `ric` is non-zero.
+pub fn encodeRequiredInsertCount(ric: u64, max_table_capacity: usize) u64 {
+    if (ric == 0) return 0;
+    const max_entries: u64 = @as(u64, max_table_capacity) / 32;
+    std.debug.assert(max_entries > 0);
+    return ric % (2 * max_entries) + 1;
 }
 
 fn encodeRep(
@@ -238,9 +246,10 @@ test "encode: dynamic table exact match produces RIC > 0" {
         &buf,
         &dyn,
     );
-    // RIC = 1 → encoded_ric = 1 → buf[0] = 0x01
+    // RIC = 1, MaxEntries = 512/32 = 16 → encoded RIC = 1 mod 32 + 1 = 2
+    // (RFC 9204 §4.5.1.1).
     try std.testing.expect(n >= 3);
-    try std.testing.expectEqual(@as(u8, 0x01), buf[0]); // encoded RIC = 1
+    try std.testing.expectEqual(@as(u8, 0x02), buf[0]);
     // First field byte: 1 T=0 [6-bit relative=0] = 0b1000_0000 = 0x80
     try std.testing.expectEqual(@as(u8, 0x80), buf[2]);
 }
@@ -261,4 +270,13 @@ test "encode: dynamic table name reference" {
     try std.testing.expect(n >= 3);
     // First field byte: 0 1 N=0 T=0 [4-bit relative=0] = 0b0100_0000 = 0x40
     try std.testing.expectEqual(@as(u8, 0x40), buf[2]);
+}
+
+test "encodeRequiredInsertCount: RFC 9204 §4.5.1.1 (#7)" {
+    // MaxTableCapacity 220 → MaxEntries 6, FullRange 12 (RFC 9204 Appendix B).
+    try std.testing.expectEqual(@as(u64, 0), encodeRequiredInsertCount(0, 220));
+    try std.testing.expectEqual(@as(u64, 3), encodeRequiredInsertCount(2, 220)); // B.2
+    try std.testing.expectEqual(@as(u64, 5), encodeRequiredInsertCount(4, 220)); // B.4
+    try std.testing.expectEqual(@as(u64, 1), encodeRequiredInsertCount(12, 220));
+    try std.testing.expectEqual(@as(u64, 9), encodeRequiredInsertCount(20, 220));
 }

@@ -79,7 +79,14 @@ pub const DynamicTable = struct {
 
     /// Insert a new entry, evicting oldest entries as needed to make room.
     /// Returns error.TableFull if entry_size > capacity (can never fit).
+    ///
+    /// `name` and `value` must not point into this table's storage (for
+    /// example, slices returned by get()): eviction compacts that storage
+    /// before the new entry is copied in, so such slices would read moved or
+    /// overwritten bytes. Copy a referenced name or value out first
+    /// (RFC 9204 §3.2.2).
     pub fn insert(self: *DynamicTable, name: []const u8, value: []const u8) Error!void {
+        std.debug.assert(!self.aliases(name) and !self.aliases(value));
         const entry_size = name.len + value.len + 32;
         if (entry_size > self.capacity) return error.TableFull;
         if (self.slot_count >= self.slots.len) return error.TableFull;
@@ -157,6 +164,14 @@ pub const DynamicTable = struct {
                 return oldest + @as(u64, i);
         }
         return null;
+    }
+
+    /// True if `bytes` overlaps this table's string storage.
+    fn aliases(self: *const DynamicTable, bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        const start = @intFromPtr(bytes.ptr);
+        const data_start = @intFromPtr(self.data.ptr);
+        return start < data_start + self.data.len and data_start < start + bytes.len;
     }
 
     fn evictOldest(self: *DynamicTable) void {

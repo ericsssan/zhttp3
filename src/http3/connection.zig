@@ -43,11 +43,17 @@ const Shutdown = shutdown_mod.Shutdown;
 
 /// Compile-time configuration — all buffer sizes fixed, no heap allocation.
 pub const Config = struct {
-    /// Maximum number of decoded header fields per request.
+    /// Maximum number of decoded header fields per request, pseudo-header
+    /// fields included. At most `max_header_fields_limit`.
     max_header_fields: usize = 64,
     /// Scratch buffer size for QPACK Huffman-decoded strings (per request).
     max_header_string_buf: usize = 4096,
 };
+
+/// Upper bound for `Config.max_header_fields`: every regular field of a request
+/// must fit in `server_types.Headers` (MAX_HEADERS entries), plus the four
+/// request pseudo-header fields (:method, :scheme, :authority, :path).
+pub const max_header_fields_limit = server_types.MAX_HEADERS + 4;
 
 pub const Error = error{
     /// Input buffer is truncated or payload is incomplete.
@@ -60,6 +66,10 @@ pub const Error = error{
     UnexpectedFrame,
     /// QPACK decoding of request headers failed.
     InvalidHeaders,
+    /// The request has more regular header fields than server_types.Headers
+    /// can hold (MAX_HEADERS). The caller may respond 431 (Request Header
+    /// Fields Too Large) or reset the stream — RFC 9114 §4.2.2.
+    TooManyHeaders,
     /// Peer sent SETTINGS twice on the control stream.
     DuplicateSettings,
     /// Non-SETTINGS frame arrived before the peer's first SETTINGS frame.
@@ -72,11 +82,29 @@ pub const Error = error{
     ShutdownError,
 };
 
+/// End offset of a frame payload that starts at `payload_start` in a buffer of
+/// `buf_len` bytes, or null if the payload extends past the end of the buffer.
+///
+/// `payload_len` comes off the wire (up to 2^62-1), so it is compared against
+/// the remaining bytes before being cast to usize or added; on 32-bit targets
+/// a direct @intCast would panic.
+fn payloadEnd(buf_len: usize, payload_start: usize, payload_len: u64) ?usize {
+    if (payload_start > buf_len) return null;
+    if (payload_len > buf_len - payload_start) return null;
+    return payload_start + @as(usize, @intCast(payload_len));
+}
+
 // ----------------------------------------------------------------------------
 // Connection
 // ----------------------------------------------------------------------------
 
 pub fn Connection(comptime cfg: Config) type {
+    if (cfg.max_header_fields > max_header_fields_limit) {
+        @compileError(std.fmt.comptimePrint(
+            "Config.max_header_fields ({d}) exceeds max_header_fields_limit ({d})",
+            .{ cfg.max_header_fields, max_header_fields_limit },
+        ));
+    }
     return struct {
         const Self = @This();
 
@@ -145,9 +173,8 @@ pub fn Connection(comptime cfg: Config) type {
             while (pos < buf.len) {
                 const hdr = frame.parseHeader(buf[pos..]) catch break;
                 const payload_start = pos + hdr.header_len;
-                const payload_len: usize = @intCast(hdr.payload_len);
-                const payload_end = payload_start + payload_len;
-                if (payload_end > buf.len) break; // incomplete payload
+                const payload_end = payloadEnd(buf.len, payload_start, hdr.payload_len) orelse
+                    break; // incomplete payload
                 try self.handleControlFrame(hdr.frame_type, buf[payload_start..payload_end]);
                 pos = payload_end;
             }
@@ -213,9 +240,8 @@ pub fn Connection(comptime cfg: Config) type {
             const hdr = frame.parseHeader(in_buf) catch return error.Incomplete;
             if (hdr.frame_type != frame.FrameType.headers) return error.UnexpectedFrame;
             const header_block_start = hdr.header_len;
-            const header_block_len: usize = @intCast(hdr.payload_len);
-            const header_block_end = header_block_start + header_block_len;
-            if (header_block_end > in_buf.len) return error.Incomplete;
+            const header_block_end = payloadEnd(in_buf.len, header_block_start, hdr.payload_len) orelse
+                return error.Incomplete;
 
             // -- 2. QPACK-decode the header block (static-only) ---------------
             const field_count = qpack_dec.decode(
@@ -223,7 +249,6 @@ pub fn Connection(comptime cfg: Config) type {
                 &self.req_fields,
                 &self.req_strings,
                 null, // static-only
-                0,
             ) catch return error.InvalidHeaders;
 
             // -- 3. Build Request from decoded pseudo-headers + regular headers
@@ -245,7 +270,7 @@ pub fn Connection(comptime cfg: Config) type {
                         req.path = f.value;
                     }
                 } else if (!std.mem.startsWith(u8, f.name, ":")) {
-                    req.headers.add(f.name, f.value);
+                    req.headers.add(f.name, f.value) catch return error.TooManyHeaders;
                 }
                 // :scheme, :authority — consumed by HTTP/3 framing, not passed to handler
             }
@@ -256,9 +281,7 @@ pub fn Connection(comptime cfg: Config) type {
                 const data_hdr = frame.parseHeader(in_buf[body_pos..]) catch break;
                 if (data_hdr.frame_type != frame.FrameType.data) break;
                 const data_start = body_pos + data_hdr.header_len;
-                const data_len: usize = @intCast(data_hdr.payload_len);
-                const data_end = data_start + data_len;
-                if (data_end > in_buf.len) break;
+                const data_end = payloadEnd(in_buf.len, data_start, data_hdr.payload_len) orelse break;
                 req.body = in_buf[data_start..data_end]; // last DATA frame wins
                 body_pos = data_end;
             }
@@ -543,7 +566,7 @@ fn pushHandler(req: *const Request, res: *Response) void {
     _ = req;
     res.status = 200;
     res.body = "main";
-    _ = res.addPush("GET", "/style.css");
+    _ = res.addPush("GET", "/style.css") catch unreachable;
 }
 
 /// Build a minimal QPACK-encoded request stream into buf.
@@ -591,7 +614,6 @@ fn parseResponseHeaders(
         out,
         strings,
         null,
-        0,
     );
 }
 
@@ -717,7 +739,7 @@ test "Connection.processRequest: response headers forwarded" {
         fn h(req: *const Request, res: *Response) void {
             _ = req;
             res.status = 200;
-            res.headers.add("content-type", "application/json");
+            res.headers.add("content-type", "application/json") catch unreachable;
             res.body = "{}";
         }
     };
@@ -771,7 +793,7 @@ test "Connection.buildPushPromise: produces valid PUSH_PROMISE frame" {
     // Decode the QPACK header block and check :method + :path.
     var resp_fields: [8]QpackField = undefined;
     var resp_strings: [256]u8 = undefined;
-    const fc = try qpack_dec.decode(parsed.header_block, &resp_fields, &resp_strings, null, 0);
+    const fc = try qpack_dec.decode(parsed.header_block, &resp_fields, &resp_strings, null);
     var has_method = false;
     var has_path = false;
     for (resp_fields[0..fc]) |f| {
@@ -816,4 +838,110 @@ test "Connection.initiateShutdown: writes GOAWAY, transitions to draining" {
 
     conn.requestFinished();
     try std_.testing.expect(conn.isClosed());
+}
+
+// ---- Regression tests: request header overflow (#4) -----------------------
+
+/// Build a request stream (HEADERS frame only) with :method, :path and
+/// `n_regular` regular header fields named "x-h<i>".
+fn buildRequestWithHeaders(n_regular: usize, buf: []u8) !usize {
+    var names: [server_types.MAX_HEADERS + 8][8]u8 = undefined;
+    var fields_buf: [server_types.MAX_HEADERS + 8]QpackField = undefined;
+    var fc: usize = 0;
+    fields_buf[fc] = .{ .name = ":method", .value = "GET" };
+    fc += 1;
+    fields_buf[fc] = .{ .name = ":path", .value = "/" };
+    fc += 1;
+    for (0..n_regular) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "x-h{d}", .{i});
+        fields_buf[fc] = .{ .name = name, .value = "v" };
+        fc += 1;
+    }
+    // The encoder handles at most 64 field lines per call. Static-only field
+    // lines don't depend on each other, so encode in two halves and join them,
+    // dropping the second half's 2-byte prefix (RIC=0, Base=0).
+    var qpack_buf: [2048]u8 = undefined;
+    const half = fc / 2;
+    var ql = try qpack_enc.encode(fields_buf[0..half], &qpack_buf, null);
+    var tail: [1024]u8 = undefined;
+    const tl = try qpack_enc.encode(fields_buf[half..fc], &tail, null);
+    std.debug.assert(tail[0] == 0x00 and tail[1] == 0x00);
+    @memcpy(qpack_buf[ql..][0 .. tl - 2], tail[2..tl]);
+    ql += tl - 2;
+
+    var pos: usize = try frame.writeHeader(buf, frame.FrameType.headers, ql);
+    @memcpy(buf[pos .. pos + ql], qpack_buf[0..ql]);
+    pos += ql;
+    return pos;
+}
+
+const HeaderCountHandler = struct {
+    var calls: usize = 0;
+    var header_count: usize = 0;
+    fn h(req: *const Request, res: *Response) void {
+        calls += 1;
+        header_count = req.headers.items().len;
+        res.status = 200;
+    }
+};
+
+test "Connection.processRequest: 65 regular request headers returns TooManyHeaders (#4)" {
+    // Raise max_header_fields so the QPACK decoder accepts all 67 fields and
+    // the overflow is caught when building Request.headers.
+    var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
+    var in_buf: [2048]u8 = undefined;
+    const in_len = try buildRequestWithHeaders(server_types.MAX_HEADERS + 1, &in_buf);
+    var out_buf: [512]u8 = undefined;
+
+    HeaderCountHandler.calls = 0;
+    try std.testing.expectError(
+        error.TooManyHeaders,
+        conn.processRequest(in_buf[0..in_len], &out_buf, HeaderCountHandler.h),
+    );
+    try std.testing.expectEqual(@as(usize, 0), HeaderCountHandler.calls);
+}
+
+test "Connection.processRequest: 64 regular request headers are accepted (#4)" {
+    var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
+    var in_buf: [2048]u8 = undefined;
+    const in_len = try buildRequestWithHeaders(server_types.MAX_HEADERS, &in_buf);
+    var out_buf: [512]u8 = undefined;
+
+    HeaderCountHandler.calls = 0;
+    _ = try conn.processRequest(in_buf[0..in_len], &out_buf, HeaderCountHandler.h);
+    try std.testing.expectEqual(@as(usize, 1), HeaderCountHandler.calls);
+    try std.testing.expectEqual(@as(usize, server_types.MAX_HEADERS), HeaderCountHandler.header_count);
+}
+
+test "Connection.processRequest: 65 request headers with default config is rejected (#4)" {
+    // Default max_header_fields (64) stops the QPACK decoder first.
+    var conn: DefaultConn = .{};
+    var in_buf: [2048]u8 = undefined;
+    const in_len = try buildRequestWithHeaders(server_types.MAX_HEADERS + 1, &in_buf);
+    var out_buf: [512]u8 = undefined;
+
+    HeaderCountHandler.calls = 0;
+    try std.testing.expectError(
+        error.InvalidHeaders,
+        conn.processRequest(in_buf[0..in_len], &out_buf, HeaderCountHandler.h),
+    );
+    try std.testing.expectEqual(@as(usize, 0), HeaderCountHandler.calls);
+}
+
+test "Connection.processRequest: HEADERS length beyond input returns Incomplete (#2)" {
+    // HEADERS frame claiming a 2^62-1 byte payload. The length used to be
+    // @intCast to usize before being compared, which panics on 32-bit targets.
+    var conn: DefaultConn = .{};
+    var in_buf: [16]u8 = undefined;
+    const n = try frame.writeHeader(&in_buf, frame.FrameType.headers, (1 << 62) - 1);
+    var out_buf: [512]u8 = undefined;
+    try std.testing.expectError(error.Incomplete, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
+}
+
+test "Connection.processControlBytes: frame length beyond input is left unconsumed (#2)" {
+    var conn: DefaultConn = .{};
+    var buf: [16]u8 = undefined;
+    const n = try frame.writeHeader(&buf, frame.FrameType.settings, (1 << 62) - 1);
+    try std.testing.expectEqual(@as(usize, 0), try conn.processControlBytes(buf[0..n]));
+    try std.testing.expect(!conn.peer_settings_received);
 }
