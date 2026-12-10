@@ -17,3 +17,8 @@ pub const MiddlewareFn = types.MiddlewareFn;
 
 pub const Router = router.Router;
 pub const Middleware = middleware.Middleware;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+    @import("std").testing.refAllDecls(handlers);
+}

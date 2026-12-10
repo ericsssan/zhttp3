@@ -13,3 +13,7 @@ pub const decoder_stream = @import("decoder_stream.zig");
 
 pub const Field = types.Field;
 pub const DynamicTable = dynamic_table.DynamicTable;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}
