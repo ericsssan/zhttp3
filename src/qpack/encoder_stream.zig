@@ -35,8 +35,9 @@ pub const Error = error{
 /// Process one encoder stream instruction from `buf`.
 ///
 /// `table`   – the decoder's copy of the dynamic table to update.
-/// `scratch` – temporary buffer for Huffman-decoded name/value strings
-///             during insertion (must be ≥ table.capacity bytes).
+/// `scratch` – temporary buffer for Huffman-decoded name/value strings and
+///             for copies of referenced dynamic-table names during insertion
+///             (must be ≥ table.capacity bytes).
 ///
 /// Returns the number of bytes consumed from `buf`.
 pub fn processInstruction(
@@ -63,6 +64,9 @@ fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error
     const name_idx = try int.decode(buf, 6);
     var pos = name_idx.consumed;
 
+    // Bytes of `scratch` holding a copy of a dynamic-table name (see below).
+    var name_copy_len: usize = 0;
+
     const name: []const u8 = if (t_bit == 1) blk: {
         // The static table has 99 entries; anything that does not fit in a
         // u7 is out of range too, and get() returns null for 99..127.
@@ -76,11 +80,17 @@ fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error
         if (name_idx.value >= table.insert_count) return error.InvalidIndex;
         const abs = table.insert_count - 1 - name_idx.value;
         const entry = table.get(abs) orelse return error.InvalidIndex;
-        break :blk entry.name;
+        // entry.name points into the table's own storage. Inserting may evict
+        // entries and compact that storage — possibly evicting this very entry
+        // — so copy the name out first (RFC 9204 §3.2.2).
+        if (entry.name.len > scratch.len) return error.BufferTooSmall;
+        @memcpy(scratch[0..entry.name.len], entry.name);
+        name_copy_len = entry.name.len;
+        break :blk scratch[0..entry.name.len];
     };
 
     if (pos >= buf.len) return error.Incomplete;
-    const val = try string.decode(buf[pos..], scratch);
+    const val = try string.decode(buf[pos..], scratch[name_copy_len..]);
     pos += val.consumed;
 
     table.insert(name, val.value) catch return error.TableError;
@@ -275,4 +285,65 @@ test "processInstruction: capacity 2^64-1 returns TableError (#2)" {
     const n = try int.encode(&buf, 5, std.math.maxInt(u64));
     buf[0] |= 0x20;
     try std.testing.expectError(error.TableError, processInstruction(buf[0..n], &t, &scratch));
+}
+
+// ---- Regression tests: name reference vs. eviction (#3) -------------------
+
+test "processInstruction: dynamic name ref to an entry that is evicted by the insert (#3)" {
+    var data: [100]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 100);
+    var scratch: [100]u8 = undefined;
+
+    try t.insert("aaaa", "");
+    try t.insert("bbbb", "");
+    // Insert With Name Reference, T=0, relative index 1 (→ "aaaa"), empty value.
+    // Making room evicts "aaaa" itself, so its bytes are overwritten.
+    _ = try processInstruction(&[_]u8{ 0x81, 0x00 }, &t, &scratch);
+
+    try std.testing.expectEqual(@as(u64, 3), t.insert_count);
+    try std.testing.expect(t.get(0) == null);
+    try std.testing.expectEqualStrings("bbbb", t.get(1).?.name);
+    try std.testing.expectEqualStrings("aaaa", t.get(2).?.name);
+    try std.testing.expectEqualStrings("", t.get(2).?.value);
+}
+
+test "processInstruction: dynamic name ref to an entry that moves during eviction (#3)" {
+    var data: [100]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 100);
+    var scratch: [100]u8 = undefined;
+
+    try t.insert("aaaa", "");
+    try t.insert("bbbb", "");
+    // Insert With Name Reference, T=0, relative index 0 (→ "bbbb"), value "x".
+    // Evicting "aaaa" compacts the buffer and moves "bbbb" to offset 0. The
+    // stale name slice used to alias the destination of the new entry.
+    _ = try processInstruction(&[_]u8{ 0x80, 0x01, 'x' }, &t, &scratch);
+
+    try std.testing.expectEqual(@as(u64, 3), t.insert_count);
+    try std.testing.expectEqualStrings("bbbb", t.get(1).?.name);
+    try std.testing.expectEqualStrings("", t.get(1).?.value);
+    try std.testing.expectEqualStrings("bbbb", t.get(2).?.name);
+    try std.testing.expectEqualStrings("x", t.get(2).?.value);
+}
+
+test "processInstruction: dynamic name ref with Huffman value and eviction (#3)" {
+    var data: [128]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 128);
+    var scratch: [128]u8 = undefined;
+
+    try t.insert("x-first-header", "v1");
+    try t.insert("x-second-header", "v2");
+    // T=0, relative index 1 (→ "x-first-header"), Huffman value "www.example.com".
+    // The referenced entry is evicted; the name must survive alongside a
+    // Huffman-decoded value that also lives in scratch.
+    var buf: [32]u8 = undefined;
+    buf[0] = 0x81;
+    const vlen = try string.encode("www.example.com", buf[1..]);
+    _ = try processInstruction(buf[0 .. 1 + vlen], &t, &scratch);
+
+    try std.testing.expectEqualStrings("x-first-header", t.get(2).?.name);
+    try std.testing.expectEqualStrings("www.example.com", t.get(2).?.value);
 }
