@@ -48,6 +48,11 @@ pub const Config = struct {
     max_header_fields: usize = 64,
     /// Scratch buffer size for QPACK Huffman-decoded strings (per request).
     max_header_string_buf: usize = 4096,
+    /// Largest encoded QPACK header block, the payload of the request's first
+    /// HEADERS frame, that `processRequest` accepts. A larger one fails with
+    /// `error.HeaderBlockTooLarge`, checked from the frame header before the
+    /// block has arrived, so a peer cannot keep the caller buffering one.
+    max_request_header_block: usize = 16 * 1024,
     /// Largest request body, summed over every DATA frame, that
     /// `processRequest` accepts; a larger one fails with `error.BodyTooLarge`.
     /// A body split across several DATA frames is joined in a scratch buffer
@@ -58,6 +63,11 @@ pub const Config = struct {
     /// trailer section, plus the type and length fields of every frame after
     /// the first HEADERS frame. They must be buffered whole like the body, so
     /// they are bounded too; over this, `error.SkippedFramesTooLarge`.
+    ///
+    /// DATA frame headers count here as well (2 bytes or more each), so the
+    /// number of DATA frames per request is bounded: a body sent as 1-byte
+    /// DATA frames fails at about max_request_skipped_size / 2 bytes (8 KiB
+    /// with the defaults). Raise this if clients send many small frames.
     max_request_skipped_size: usize = 16 * 1024,
 };
 
@@ -77,6 +87,10 @@ const max_push_promise_fields = server_types.MAX_HEADERS + 2;
 pub const Error = error{
     /// Input buffer is truncated or payload is incomplete.
     Incomplete,
+    /// The request's HEADERS frame declares a header block longer than
+    /// Config.max_request_header_block. The caller may respond 431 (Request
+    /// Header Fields Too Large) or reset the stream — RFC 9114 §4.2.2.
+    HeaderBlockTooLarge,
     /// The request body is larger than Config.max_request_body_size. The
     /// caller may respond 413 (Content Too Large) or reset the stream with
     /// H3_REQUEST_REJECTED or H3_EXCESSIVE_LOAD — RFC 9114 §8.1.
@@ -287,14 +301,16 @@ pub fn Connection(comptime cfg: Config) type {
         ///                  DATA before HEADERS, or DATA or HEADERS after the
         ///                  trailers. A connection error of type
         ///                  H3_FRAME_UNEXPECTED — §4.1, §7.2.
+        ///   HeaderBlockTooLarge  the first HEADERS frame is longer than
+        ///                  Config.max_request_header_block.
         ///   BodyTooLarge   the DATA payloads add up to more than
         ///                  Config.max_request_body_size.
         ///   SkippedFramesTooLarge  the unknown frames, trailers and frame
         ///                  headers add up to more than
         ///                  Config.max_request_skipped_size.
-        /// Frame types and both size limits are checked from each frame
+        /// Frame types and all three size limits are checked from each frame
         /// header, before its payload has to be present, so a peer cannot
-        /// keep the caller buffering with a huge declared length.
+        /// keep the caller buffering with a huge declared length on any frame.
         ///
         /// out_buf: destination for response stream bytes.  Written in order:
         ///         PUSH_PROMISE frames (one per queued push, if any)
@@ -451,6 +467,9 @@ pub fn Connection(comptime cfg: Config) type {
                 switch (hdr.frame_type) {
                     frame.FrameType.headers => {
                         if (seen_trailers) return error.UnexpectedFrame;
+                        // Compared as u64 so a wire length is never cast down.
+                        if (is_request_headers and hdr.payload_len > cfg.max_request_header_block)
+                            return error.HeaderBlockTooLarge;
                     },
                     frame.FrameType.data => {
                         if (header_block == null or seen_trailers) return error.UnexpectedFrame;
@@ -486,7 +505,12 @@ pub fn Connection(comptime cfg: Config) type {
                         if (header_block == null) {
                             header_block = .{ payload_start, payload_end };
                         } else {
-                            // Trailer section. Request has no field for it.
+                            // Trailer section. Request has no field for it, so
+                            // it is skipped without QPACK decoding: malformed
+                            // trailers, pseudo-header fields included, are
+                            // accepted silently. When Request gains a trailers
+                            // field, decode and validate them here — RFC 9114
+                            // §4.1.2 makes such a message malformed.
                             seen_trailers = true;
                         }
                     },
@@ -1204,14 +1228,15 @@ test "Connection.buildPushPromise: Headers.len past MAX_HEADERS returns BufferTo
     try std.testing.expectError(error.BufferTooSmall, conn.buildPushPromise(1, &p, &buf));
 }
 
-test "Connection.processRequest: HEADERS length beyond input returns Incomplete (#2)" {
+test "Connection.processRequest: 2^62-1 HEADERS length is rejected without overflow (#2)" {
     // HEADERS frame claiming a 2^62-1 byte payload. The length used to be
     // @intCast to usize before being compared, which panics on 32-bit targets.
+    // It is now refused from the frame header by max_request_header_block (#6).
     var conn: DefaultConn = .{};
     var in_buf: [16]u8 = undefined;
     const n = try frame.writeHeader(&in_buf, frame.FrameType.headers, (1 << 62) - 1);
     var out_buf: [512]u8 = undefined;
-    try std.testing.expectError(error.Incomplete, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
+    try std.testing.expectError(error.HeaderBlockTooLarge, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
 }
 
 test "Connection.processControlBytes: frame length beyond input is left unconsumed (#2)" {
@@ -1559,6 +1584,7 @@ test "Connection.processRequest: oversized DATA frame is rejected from its heade
 test "Connection.processRequest: default request size limits (#6)" {
     try std.testing.expectEqual(@as(usize, 64 * 1024), (Config{}).max_request_body_size);
     try std.testing.expectEqual(@as(usize, 16 * 1024), (Config{}).max_request_skipped_size);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), (Config{}).max_request_header_block);
 }
 
 test "Connection.processRequest: unknown frames and trailers are bounded by max_request_skipped_size (#6)" {
@@ -1634,4 +1660,42 @@ test "Connection.processRequest: floods of empty frames are bounded (#6)" {
         );
         try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
     }
+}
+
+test "Connection.processRequest: header block over max_request_header_block, no payload yet (#6)" {
+    // The caller must not be told to keep buffering (Incomplete) a header
+    // block that can never be accepted: only the frame header is present.
+    var conn: Connection(.{ .max_request_header_block = 100 }) = .{};
+    var out_buf: [512]u8 = undefined;
+    var in_buf: [64]u8 = undefined;
+
+    for ([_]u64{ 101, 1 << 40 }) |declared| {
+        var w: FrameWriter = .{ .buf = &in_buf };
+        try w.add(greaseFrameType(0), ""); // the limit applies after skipped frames too
+        w.pos += try frame.writeHeader(in_buf[w.pos..], frame.FrameType.headers, declared);
+        try std.testing.expectError(
+            error.HeaderBlockTooLarge,
+            conn.processRequest(w.bytes(), &out_buf, okHandler),
+        );
+    }
+
+    // At the limit, a block still on its way is just Incomplete.
+    const n = try frame.writeHeader(&in_buf, frame.FrameType.headers, 100);
+    try std.testing.expectError(error.Incomplete, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
+}
+
+test "Connection.processRequest: header block within max_request_header_block is accepted (#6)" {
+    var probe: [512]u8 = undefined;
+    var pw: FrameWriter = .{ .buf = &probe };
+    try pw.addRequestHeaders("GET", "/");
+    const block_len = pw.pos - (try frame.parseHeader(pw.bytes())).header_len;
+
+    var conn: Connection(.{ .max_request_header_block = 64 }) = .{};
+    try std.testing.expect(block_len <= 64);
+    var out_buf: [512]u8 = undefined;
+    _ = try conn.processRequest(pw.bytes(), &out_buf, okHandler);
+
+    var tight: Connection(.{ .max_request_header_block = 8 }) = .{};
+    try std.testing.expect(block_len > 8);
+    try std.testing.expectError(error.HeaderBlockTooLarge, tight.processRequest(pw.bytes(), &out_buf, okHandler));
 }
