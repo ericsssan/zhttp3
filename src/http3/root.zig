@@ -8,6 +8,7 @@ pub const stream = @import("stream.zig");
 pub const push = @import("push.zig");
 pub const shutdown = @import("shutdown.zig");
 pub const connection = @import("connection.zig");
+pub const error_code = @import("error_code.zig");
 
 pub const FrameType = frame.FrameType;
 pub const FrameHeader = frame.FrameHeader;
@@ -17,6 +18,7 @@ pub const StreamType = stream.StreamType;
 pub const Shutdown = shutdown.Shutdown;
 pub const ShutdownState = shutdown.ShutdownState;
 pub const Connection = connection.Connection;
+pub const H3Error = error_code.H3Error;
 
 test {
     @import("std").testing.refAllDecls(@This());
