@@ -53,6 +53,11 @@ pub const Config = struct {
     /// A body split across several DATA frames is joined in a scratch buffer
     /// of this size held in the Connection, so this is also its memory cost.
     max_request_body_size: usize = 64 * 1024,
+    /// Largest total payload of the request-stream frames `processRequest`
+    /// reads and discards: unknown or reserved frame types and the trailer
+    /// section. They must be buffered whole like the body, so they are
+    /// bounded too; over this, `error.SkippedFramesTooLarge`.
+    max_request_skipped_size: usize = 16 * 1024,
 };
 
 /// Upper bound for `Config.max_header_fields`: every regular field of a request
@@ -75,6 +80,10 @@ pub const Error = error{
     /// caller may respond 413 (Content Too Large) or reset the stream with
     /// H3_REQUEST_REJECTED or H3_EXCESSIVE_LOAD — RFC 9114 §8.1.
     BodyTooLarge,
+    /// The unknown frames and trailers on a request stream add up to more
+    /// than Config.max_request_skipped_size. The caller may close the
+    /// connection with H3_EXCESSIVE_LOAD — RFC 9114 §10.5.
+    SkippedFramesTooLarge,
     /// Output buffer is too small.
     BufferTooSmall,
     /// A varint value is out of range.
@@ -279,8 +288,11 @@ pub fn Connection(comptime cfg: Config) type {
         ///                  H3_FRAME_UNEXPECTED — §4.1, §7.2.
         ///   BodyTooLarge   the DATA payloads add up to more than
         ///                  Config.max_request_body_size.
-        /// Frame types and the body limit are checked from each frame header,
-        /// before its payload has to be present.
+        ///   SkippedFramesTooLarge  the unknown frames and trailers add up to
+        ///                  more than Config.max_request_skipped_size.
+        /// Frame types and both size limits are checked from each frame
+        /// header, before its payload has to be present, so a peer cannot
+        /// keep the caller buffering with a huge declared length.
         ///
         /// out_buf: destination for response stream bytes.  Written in order:
         ///         PUSH_PROMISE frames (one per queued push, if any)
@@ -421,6 +433,8 @@ pub fn Connection(comptime cfg: Config) type {
             var body: []const u8 = "";
             // True once `body` points into req_body rather than in_buf.
             var body_joined = false;
+            // Payload bytes of unknown frames and trailers, read and dropped.
+            var skipped: usize = 0;
 
             var pos: usize = 0;
             while (pos < in_buf.len) {
@@ -430,6 +444,7 @@ pub fn Connection(comptime cfg: Config) type {
                 switch (hdr.frame_type) {
                     frame.FrameType.headers => {
                         if (seen_trailers) return error.UnexpectedFrame;
+                        if (header_block != null) try checkSkipped(skipped, hdr.payload_len);
                     },
                     frame.FrameType.data => {
                         if (header_block == null or seen_trailers) return error.UnexpectedFrame;
@@ -441,6 +456,7 @@ pub fn Connection(comptime cfg: Config) type {
                     else => {
                         if (isForbiddenOnRequestStream(hdr.frame_type)) return error.UnexpectedFrame;
                         // Any other type is unknown or reserved: skipped (§9).
+                        try checkSkipped(skipped, hdr.payload_len);
                     },
                 }
 
@@ -456,6 +472,7 @@ pub fn Connection(comptime cfg: Config) type {
                         } else {
                             // Trailer section. Request has no field for it.
                             seen_trailers = true;
+                            skipped += payload.len;
                         }
                     },
                     frame.FrameType.data => if (payload.len > 0) {
@@ -471,13 +488,21 @@ pub fn Connection(comptime cfg: Config) type {
                             body = self.req_body[0..new_len];
                         }
                     },
-                    else => {},
+                    else => skipped += payload.len,
                 }
                 pos = payload_end;
             }
 
             const hb = header_block orelse return error.Incomplete;
             return .{ .header_block_start = hb[0], .header_block_end = hb[1], .body = body };
+        }
+
+        /// Reject a frame to be skipped whose declared payload would take the
+        /// skipped total past Config.max_request_skipped_size.
+        fn checkSkipped(skipped: usize, payload_len: u64) Error!void {
+            // skipped <= max_request_skipped_size; compared as u64 (#2).
+            if (payload_len > cfg.max_request_skipped_size - skipped)
+                return error.SkippedFramesTooLarge;
         }
 
         // ---- Server push ----------------------------------------------------
@@ -1524,6 +1549,61 @@ test "Connection.processRequest: oversized DATA frame is rejected from its heade
     try std.testing.expectError(error.BodyTooLarge, conn.processRequest(w.bytes(), &out_buf, okHandler));
 }
 
-test "Connection.processRequest: default max_request_body_size (#6)" {
+test "Connection.processRequest: default request size limits (#6)" {
     try std.testing.expectEqual(@as(usize, 64 * 1024), (Config{}).max_request_body_size);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), (Config{}).max_request_skipped_size);
+}
+
+test "Connection.processRequest: unknown frames and trailers are bounded by max_request_skipped_size (#6)" {
+    var conn: Connection(.{ .max_request_skipped_size = 16 }) = .{};
+    var out_buf: [512]u8 = undefined;
+
+    // 10 + 6 bytes of grease: exactly the limit.
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.add(greaseFrameType(0), "0123456789");
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "body");
+    try w.add(greaseFrameType(1), "abcdef");
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqualStrings("body", BodyCapture.seen());
+
+    // One more grease byte is over.
+    try w.add(greaseFrameType(2), "x");
+    BodyCapture.reset();
+    try std.testing.expectError(
+        error.SkippedFramesTooLarge,
+        conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+    );
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+
+    // Trailers count toward the same limit.
+    w.pos = 0;
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(greaseFrameType(0), "0123456789");
+    try w.addTrailers("x-checksum", "abc123");
+    try std.testing.expectError(
+        error.SkippedFramesTooLarge,
+        conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+    );
+}
+
+test "Connection.processRequest: huge unknown frame or trailers rejected from the header alone (#6)" {
+    // Skipping unknown frames must not let a peer keep the caller buffering
+    // (Incomplete) without bound. 2^62-1 also checks the length is compared
+    // without a usize cast (32-bit targets, #2).
+    var conn: DefaultConn = .{};
+    var out_buf: [512]u8 = undefined;
+    for ([_]u64{ greaseFrameType(5), frame.FrameType.headers }) |t| {
+        var in_buf: [512]u8 = undefined;
+        var w: FrameWriter = .{ .buf = &in_buf };
+        try w.addRequestHeaders("POST", "/upload");
+        try w.add(frame.FrameType.data, "body");
+        w.pos += try frame.writeHeader(in_buf[w.pos..], t, (1 << 62) - 1);
+        try std.testing.expectError(
+            error.SkippedFramesTooLarge,
+            conn.processRequest(w.bytes(), &out_buf, okHandler),
+        );
+    }
 }
