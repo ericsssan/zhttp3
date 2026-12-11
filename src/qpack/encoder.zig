@@ -16,65 +16,79 @@ const string = @import("string.zig");
 const DynamicTable = @import("dynamic_table.zig").DynamicTable;
 pub const Field = @import("types.zig").Field;
 
-/// Maximum field lines handled in a single header block.
-const MAX_FIELDS = 64;
+pub const EncodeError = error{
+    /// The output buffer is too small for the header block.
+    BufferTooSmall,
+    /// The dynamic table's max capacity is under 32 bytes, so it holds no
+    /// entries and no non-zero Required Insert Count can be encoded.
+    InvalidTableCapacity,
+};
+
+/// How a field line is represented on the wire.
+const Rep = union(enum) {
+    indexed_static: u7,
+    indexed_dynamic: u64,
+    name_ref_static: struct { idx: u7, value: []const u8 },
+    name_ref_dynamic: struct { abs: u64, value: []const u8 },
+    literal_name: Field,
+
+    /// Absolute dynamic table index this representation references, if any.
+    fn dynamicIndex(self: Rep) ?u64 {
+        return switch (self) {
+            .indexed_dynamic => |abs| abs,
+            .name_ref_dynamic => |r| r.abs,
+            else => null,
+        };
+    }
+};
+
+/// Pick the representation for `field`, preferring exact matches over name
+/// references and the static table over the dynamic table.
+fn chooseRep(field: Field, dyn: ?*const DynamicTable) Rep {
+    if (static_table.findExact(field.name, field.value)) |idx| {
+        return .{ .indexed_static = idx };
+    }
+    if (dyn) |d| {
+        if (d.findExact(field.name, field.value)) |abs| return .{ .indexed_dynamic = abs };
+    }
+    if (static_table.findName(field.name)) |idx| {
+        return .{ .name_ref_static = .{ .idx = idx, .value = field.value } };
+    }
+    if (dyn) |d| {
+        if (d.findName(field.name)) |abs| {
+            return .{ .name_ref_dynamic = .{ .abs = abs, .value = field.value } };
+        }
+    }
+    return .{ .literal_name = field };
+}
 
 /// Encodes `fields` into a QPACK header block written to `buf`.
 /// `dyn` is the optional dynamic table to use for additional compression.
+/// There is no limit on the number of fields beyond the size of `buf`.
 /// Returns the number of bytes written.
 pub fn encode(
     fields: []const Field,
     buf: []u8,
     dyn: ?*const DynamicTable,
-) error{BufferTooSmall}!usize {
-    if (fields.len > MAX_FIELDS) return error.BufferTooSmall;
-
-    // Pass 1: determine representation for each field, track max dynamic index.
-    const Rep = union(enum) {
-        indexed_static: u7,
-        indexed_dynamic: u64,
-        name_ref_static: struct { idx: u7, value: []const u8 },
-        name_ref_dynamic: struct { abs: u64, value: []const u8 },
-        literal_name: Field,
-    };
-
-    var reps: [MAX_FIELDS]Rep = undefined;
-    var max_dyn_abs: ?u64 = null;
-
-    for (fields, 0..) |field, i| {
-        reps[i] = blk: {
-            if (static_table.findExact(field.name, field.value)) |idx| {
-                break :blk Rep{ .indexed_static = idx };
-            }
-            if (dyn) |d| {
-                if (d.findExact(field.name, field.value)) |abs| {
-                    if (max_dyn_abs == null or abs > max_dyn_abs.?) max_dyn_abs = abs;
-                    break :blk Rep{ .indexed_dynamic = abs };
-                }
-            }
-            if (static_table.findName(field.name)) |idx| {
-                break :blk Rep{ .name_ref_static = .{ .idx = idx, .value = field.value } };
-            }
-            if (dyn) |d| {
-                if (d.findName(field.name)) |abs| {
-                    if (max_dyn_abs == null or abs > max_dyn_abs.?) max_dyn_abs = abs;
-                    break :blk Rep{ .name_ref_dynamic = .{ .abs = abs, .value = field.value } };
-                }
-            }
-            break :blk Rep{ .literal_name = field };
-        };
+) EncodeError!usize {
+    // Pass 1: the Required Insert Count is one past the highest dynamic
+    // index referenced. Representations depend only on `fields` and `dyn`,
+    // so pass 2 recomputes them instead of storing them. Static-only
+    // encoding needs no first pass.
+    var ric: u64 = 0;
+    if (dyn != null) {
+        for (fields) |field| {
+            if (chooseRep(field, dyn).dynamicIndex()) |abs| ric = @max(ric, abs + 1);
+        }
     }
 
-    // Compute RIC, base and delta_base.
     // base = insert_count (we always use the current insert count as base,
     // so all relative indices are non-negative).
     const insert_count: u64 = if (dyn) |d| d.insert_count else 0;
-    const ric: u64 = if (max_dyn_abs) |abs| abs + 1 else 0;
     const delta_base: u64 = insert_count - ric; // S=0, always ≥ 0
 
     // Encode RIC using the wraparound encoding (RFC 9204 §4.5.1.1).
-    // ric > 0 implies dyn is set and holds an entry, so MaxEntries ≥ 1.
-    const encoded_ric: u64 = if (ric == 0) 0 else encodeRequiredInsertCount(ric, dyn.?.max_capacity);
+    const encoded_ric: u64 = if (ric == 0) 0 else try encodeRequiredInsertCount(ric, dyn.?.max_capacity);
 
     // Encode prefix into a small temp buffer (≤ 8 bytes is always sufficient).
     var prefix: [8]u8 = undefined;
@@ -88,8 +102,8 @@ pub fn encode(
     var pos: usize = p_pos;
 
     // Pass 2: encode each field line.
-    for (fields, 0..) |_, i| {
-        pos += try encodeRep(reps[i], insert_count, buf[pos..]);
+    for (fields) |field| {
+        pos += try encodeRep(chooseRep(field, dyn), insert_count, buf[pos..]);
     }
 
     return pos;
@@ -97,17 +111,17 @@ pub fn encode(
 
 /// Encode a Required Insert Count for the header block prefix — RFC 9204
 /// §4.5.1.1. `max_table_capacity` is the peer decoder's
-/// SETTINGS_QPACK_MAX_TABLE_CAPACITY; it must allow at least one entry when
-/// `ric` is non-zero.
-pub fn encodeRequiredInsertCount(ric: u64, max_table_capacity: usize) u64 {
+/// SETTINGS_QPACK_MAX_TABLE_CAPACITY. Returns error.InvalidTableCapacity if
+/// `ric` is non-zero but the capacity allows no entries (under 32 bytes).
+pub fn encodeRequiredInsertCount(ric: u64, max_table_capacity: usize) error{InvalidTableCapacity}!u64 {
     if (ric == 0) return 0;
     const max_entries: u64 = @as(u64, max_table_capacity) / 32;
-    std.debug.assert(max_entries > 0);
+    if (max_entries == 0) return error.InvalidTableCapacity;
     return ric % (2 * max_entries) + 1;
 }
 
 fn encodeRep(
-    rep: anytype, // Rep union
+    rep: Rep,
     insert_count: u64,
     buf: []u8,
 ) error{BufferTooSmall}!usize {
@@ -274,9 +288,69 @@ test "encode: dynamic table name reference" {
 
 test "encodeRequiredInsertCount: RFC 9204 §4.5.1.1 (#7)" {
     // MaxTableCapacity 220 → MaxEntries 6, FullRange 12 (RFC 9204 Appendix B).
-    try std.testing.expectEqual(@as(u64, 0), encodeRequiredInsertCount(0, 220));
-    try std.testing.expectEqual(@as(u64, 3), encodeRequiredInsertCount(2, 220)); // B.2
-    try std.testing.expectEqual(@as(u64, 5), encodeRequiredInsertCount(4, 220)); // B.4
-    try std.testing.expectEqual(@as(u64, 1), encodeRequiredInsertCount(12, 220));
-    try std.testing.expectEqual(@as(u64, 9), encodeRequiredInsertCount(20, 220));
+    try std.testing.expectEqual(@as(u64, 0), try encodeRequiredInsertCount(0, 220));
+    try std.testing.expectEqual(@as(u64, 3), try encodeRequiredInsertCount(2, 220)); // B.2
+    try std.testing.expectEqual(@as(u64, 5), try encodeRequiredInsertCount(4, 220)); // B.4
+    try std.testing.expectEqual(@as(u64, 1), try encodeRequiredInsertCount(12, 220));
+    try std.testing.expectEqual(@as(u64, 9), try encodeRequiredInsertCount(20, 220));
+}
+
+// ---- Regression tests: QPACK and header-limit cleanups (#31) --------------
+
+test "encodeRequiredInsertCount: capacity under 32 returns InvalidTableCapacity (#31)" {
+    // MaxEntries = capacity / 32 = 0 used to trip an assert, or divide by
+    // zero in ReleaseFast.
+    try std.testing.expectError(error.InvalidTableCapacity, encodeRequiredInsertCount(1, 0));
+    try std.testing.expectError(error.InvalidTableCapacity, encodeRequiredInsertCount(5, 31));
+    // RIC 0 needs no table at all.
+    try std.testing.expectEqual(@as(u64, 0), try encodeRequiredInsertCount(0, 0));
+    try std.testing.expectEqual(@as(u64, 2), try encodeRequiredInsertCount(1, 32));
+}
+
+test "encode: more than 64 fields round-trips (#31)" {
+    const decoder = @import("decoder.zig");
+    var names: [100][8]u8 = undefined;
+    var fields: [100]Field = undefined;
+    for (&fields, 0..) |*f, i| {
+        f.* = .{ .name = try std.fmt.bufPrint(&names[i], "x-h{d}", .{i}), .value = "v" };
+    }
+
+    var buf: [2048]u8 = undefined;
+    const n = try encode(&fields, &buf, null);
+
+    var out: [100]Field = undefined;
+    var strings: [2048]u8 = undefined;
+    try std.testing.expectEqual(fields.len, try decoder.decode(buf[0..n], &out, &strings, null));
+    for (fields, out) |want, got| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqualStrings(want.value, got.value);
+    }
+}
+
+test "encode: more than 64 fields with the dynamic table round-trips (#31)" {
+    const decoder = @import("decoder.zig");
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.insert("x-a", "1");
+    try dyn.insert("x-b", "2");
+
+    // 80 fields alternating a dynamic exact match and a dynamic name ref.
+    var fields: [80]Field = undefined;
+    for (&fields, 0..) |*f, i| {
+        f.* = if (i % 2 == 0) .{ .name = "x-a", .value = "1" } else .{ .name = "x-b", .value = "other" };
+    }
+
+    var buf: [1024]u8 = undefined;
+    const n = try encode(&fields, &buf, &dyn);
+    // RIC = 2 (x-b is absolute index 1), MaxEntries 16 → encoded 2 mod 32 + 1.
+    try std.testing.expectEqual(@as(u8, 0x03), buf[0]);
+
+    var out: [80]Field = undefined;
+    var strings: [256]u8 = undefined;
+    try std.testing.expectEqual(fields.len, try decoder.decode(buf[0..n], &out, &strings, &dyn));
+    for (fields, out) |want, got| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqualStrings(want.value, got.value);
+    }
 }

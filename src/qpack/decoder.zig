@@ -30,7 +30,8 @@ pub const Field = @import("types.zig").Field;
 pub const DecodeError = error{
     /// Header block references the dynamic table and dyn is null.
     DynamicTableRequired,
-    /// RIC > known_received_count; the stream is blocked.
+    /// The Required Insert Count is above dyn.insert_count; the stream is
+    /// blocked until the encoder stream delivers the missing inserts.
     BlockedStream,
     /// Malformed header block (invalid index, bad encoding, etc.).
     InvalidInput,
@@ -42,7 +43,9 @@ pub const DecodeError = error{
     InvalidCode,
     /// EOS symbol appeared in a header string value.
     EosInValue,
-    /// Output slice too small.
+    /// The header block has more field lines than `out_fields` can hold.
+    TooManyFields,
+    /// The `strings` scratch buffer is too small for the Huffman-decoded data.
     BufferTooSmall,
 };
 
@@ -53,7 +56,8 @@ pub const DecodeError = error{
 /// Its `max_capacity` must be the SETTINGS_QPACK_MAX_TABLE_CAPACITY this
 /// decoder advertised, since the Required Insert Count encoding depends on it.
 ///
-/// Returns the number of fields written to `out_fields`.
+/// Returns the number of fields written to `out_fields`, or
+/// error.TooManyFields if the block has more field lines than fit in it.
 pub fn decode(
     buf: []const u8,
     out_fields: []Field,
@@ -97,7 +101,7 @@ pub fn decode(
     // ---- Field lines ---------------------------------------------------------
 
     while (pos < buf.len) {
-        if (field_count >= out_fields.len) return error.BufferTooSmall;
+        if (field_count >= out_fields.len) return error.TooManyFields;
         const byte = buf[pos];
 
         if ((byte & 0x80) != 0) {
@@ -639,10 +643,34 @@ test "decodeRequiredInsertCount inverts encodeRequiredInsertCount (#7)" {
         const hi = total + max_entries;
         var ric: u64 = if (hi >= 2 * max_entries) hi - 2 * max_entries + 1 else 1;
         while (ric <= hi) : (ric += 1) {
-            const enc = encoder.encodeRequiredInsertCount(ric, capacity);
+            const enc = try encoder.encodeRequiredInsertCount(ric, capacity);
             try std.testing.expectEqual(ric, try decodeRequiredInsertCount(enc, capacity, total));
         }
     }
     // A zero-capacity table can't be referenced at all.
     try std.testing.expectError(error.InvalidInput, decodeRequiredInsertCount(1, 0, 0));
+}
+
+// ---- Regression tests: QPACK and header-limit cleanups (#31) --------------
+
+test "decode: more field lines than out_fields returns TooManyFields (#31)" {
+    // Three static indexed field lines (:method GET), room for two.
+    const buf = [_]u8{ 0x00, 0x00, 0xd1, 0xd1, 0xd1 };
+    var fields: [2]Field = undefined;
+    var strings: [256]u8 = undefined;
+    try std.testing.expectError(error.TooManyFields, decode(&buf, &fields, &strings, null));
+
+    // Exactly as many field lines as fit still decodes.
+    try std.testing.expectEqual(@as(usize, 2), try decode(buf[0..4], &fields, &strings, null));
+}
+
+test "decode: string scratch overflow stays BufferTooSmall (#31)" {
+    // Literal with static name ref (:path) and a Huffman-coded value that
+    // decodes to 24 bytes; a 4-byte scratch buffer can't hold it.
+    var buf: [64]u8 = undefined;
+    const encoder = @import("encoder.zig");
+    const n = try encoder.encode(&.{.{ .name = ":path", .value = "/hello-world-hello-world" }}, &buf, null);
+    var fields: [8]Field = undefined;
+    var strings: [4]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, decode(buf[0..n], &fields, &strings, null));
 }
