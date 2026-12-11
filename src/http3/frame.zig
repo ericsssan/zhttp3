@@ -20,6 +20,10 @@
 //   GOAWAY      0x07  stream_id varint           §7.2.6
 //   MAX_PUSH_ID 0x0d  push_id varint             §7.2.7
 //
+// Types 0x02, 0x06, 0x08 and 0x09 were HTTP/2 frame types with no HTTP/3
+// equivalent. They are reserved and their receipt is H3_FRAME_UNEXPECTED
+// (§7.2.8, §11.2.1).
+//
 // DATA and HEADERS frames carry variable-length payloads managed by the
 // caller; only header helpers are provided for those types.
 
@@ -33,6 +37,16 @@ pub const FrameType = struct {
     pub const push_promise: u64 = 0x05;
     pub const goaway: u64 = 0x07;
     pub const max_push_id: u64 = 0x0d;
+
+    /// True for the HTTP/2 frame types reserved in HTTP/3 (PRIORITY 0x02,
+    /// PING 0x06, WINDOW_UPDATE 0x08, CONTINUATION 0x09). Receiving one is a
+    /// connection error of type H3_FRAME_UNEXPECTED — RFC 9114 §7.2.8.
+    pub fn isReservedHttp2(frame_type: u64) bool {
+        return switch (frame_type) {
+            0x02, 0x06, 0x08, 0x09 => true,
+            else => false,
+        };
+    }
 };
 
 /// Parsed HTTP/3 frame header (type + payload length).
@@ -46,6 +60,15 @@ pub const FrameHeader = struct {
 pub const ParseError = error{
     /// Input is truncated (frame header or payload is incomplete).
     Incomplete,
+};
+
+/// Errors from parsing a complete frame payload (the frame header has already
+/// delimited it, so a short payload is malformed, not incomplete).
+pub const PayloadError = error{
+    /// The payload does not hold exactly the fields the frame type defines:
+    /// it is too short, or it has trailing bytes — RFC 9114 §7.1. The
+    /// receiver treats this as a connection error of type H3_FRAME_ERROR.
+    Malformed,
 };
 
 pub const WriteError = error{
@@ -81,6 +104,17 @@ pub fn writeHeader(buf: []u8, frame_type: u64, payload_len: u64) WriteError!usiz
 }
 
 // ----------------------------------------------------------------------------
+// Single-varint payloads (GOAWAY, CANCEL_PUSH, MAX_PUSH_ID)
+// ----------------------------------------------------------------------------
+
+/// Decode a payload that must be exactly one varint.
+fn parseSingleVarint(payload: []const u8) PayloadError!u64 {
+    const r = varint.decode(payload) catch return error.Malformed;
+    if (r.consumed != payload.len) return error.Malformed;
+    return r.value;
+}
+
+// ----------------------------------------------------------------------------
 // GOAWAY — §7.2.6: payload = stream_id (varint)
 // ----------------------------------------------------------------------------
 
@@ -92,9 +126,8 @@ pub fn writeGoaway(buf: []u8, stream_id: u64) WriteError!usize {
     return pos;
 }
 
-pub fn parseGoaway(payload: []const u8) ParseError!u64 {
-    const r = try varint.decode(payload);
-    return r.value;
+pub fn parseGoaway(payload: []const u8) PayloadError!u64 {
+    return parseSingleVarint(payload);
 }
 
 // ----------------------------------------------------------------------------
@@ -109,9 +142,8 @@ pub fn writeCancelPush(buf: []u8, push_id: u64) WriteError!usize {
     return pos;
 }
 
-pub fn parseCancelPush(payload: []const u8) ParseError!u64 {
-    const r = try varint.decode(payload);
-    return r.value;
+pub fn parseCancelPush(payload: []const u8) PayloadError!u64 {
+    return parseSingleVarint(payload);
 }
 
 // ----------------------------------------------------------------------------
@@ -126,9 +158,8 @@ pub fn writeMaxPushId(buf: []u8, push_id: u64) WriteError!usize {
     return pos;
 }
 
-pub fn parseMaxPushId(payload: []const u8) ParseError!u64 {
-    const r = try varint.decode(payload);
-    return r.value;
+pub fn parseMaxPushId(payload: []const u8) PayloadError!u64 {
+    return parseSingleVarint(payload);
 }
 
 // ----------------------------------------------------------------------------
@@ -243,4 +274,35 @@ test "all known frame types encode with correct type byte" {
         _ = try writeHeader(&buf, tc.t, 0);
         try std.testing.expectEqual(tc.expected_first_byte, buf[0]);
     }
+}
+
+test "single-varint payloads: trailing bytes are Malformed (RFC 9114 §7.1)" {
+    const std = @import("std");
+    // 0x05 followed by a stray byte: one varint plus garbage.
+    const trailing = [_]u8{ 0x05, 0x00 };
+    try std.testing.expectError(error.Malformed, parseGoaway(&trailing));
+    try std.testing.expectError(error.Malformed, parseCancelPush(&trailing));
+    try std.testing.expectError(error.Malformed, parseMaxPushId(&trailing));
+}
+
+test "single-varint payloads: empty or truncated payload is Malformed" {
+    const std = @import("std");
+    const empty = [_]u8{};
+    // 0x40 starts a 2-byte varint, but the payload ends after 1 byte.
+    const truncated = [_]u8{0x40};
+    inline for (.{ parseGoaway, parseCancelPush, parseMaxPushId }) |parse| {
+        try std.testing.expectError(error.Malformed, parse(&empty));
+        try std.testing.expectError(error.Malformed, parse(&truncated));
+    }
+}
+
+test "FrameType.isReservedHttp2: exactly 0x02, 0x06, 0x08, 0x09" {
+    const std = @import("std");
+    var t: u64 = 0;
+    while (t < 0x40) : (t += 1) {
+        const expected = t == 0x02 or t == 0x06 or t == 0x08 or t == 0x09;
+        try std.testing.expectEqual(expected, FrameType.isReservedHttp2(t));
+    }
+    // A GREASE type (0x1f * N + 0x21) is not reserved-HTTP/2.
+    try std.testing.expect(!FrameType.isReservedHttp2(0x21));
 }

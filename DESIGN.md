@@ -86,6 +86,34 @@ GOAWAY      (0x7)  — graceful shutdown signal
 MAX_PUSH_ID (0xD)  — flow control for server push
 ```
 
+Control-stream validation (`Connection.processControlBytes`). Every failure
+is a connection error; `connection.controlErrorCode(err)` gives the code to
+close with:
+
+| Peer sends | Zig error | H3 error code |
+|---|---|---|
+| A first frame other than SETTINGS (§6.2.1) | `MissingSettings` | H3_MISSING_SETTINGS |
+| A second SETTINGS frame (§7.2.4) | `DuplicateSettings` | H3_FRAME_UNEXPECTED |
+| DATA, HEADERS or PUSH_PROMISE (§7.2.1, §7.2.2, §7.2.5) | `UnexpectedFrame` | H3_FRAME_UNEXPECTED |
+| HTTP/2 frame type 0x02, 0x06, 0x08 or 0x09 (§7.2.8) | `UnexpectedFrame` | H3_FRAME_UNEXPECTED |
+| GOAWAY, CANCEL_PUSH or MAX_PUSH_ID whose payload is not exactly one varint, including a length of 0 or over 8 (§7.1) | `InvalidFrame` | H3_FRAME_ERROR |
+| SETTINGS payload that ends inside a pair (§7.1) | `InvalidFrame` | H3_FRAME_ERROR |
+| A repeated known setting identifier, or HTTP/2 setting 0x00, 0x02–0x05 (§7.2.4, §7.2.4.1) | `InvalidSettings` | H3_SETTINGS_ERROR |
+| A MAX_PUSH_ID lower than the previous one (§7.2.7) | `InvalidId` | H3_ID_ERROR |
+| A GOAWAY ID higher than the previous one (§5.2) | `InvalidId` | H3_ID_ERROR |
+| CANCEL_PUSH for a push ID never promised (§7.2.3) | `InvalidId` | H3_ID_ERROR |
+| SETTINGS longer than `max_settings_payload_len` (16 KiB) | `SettingsTooLarge` | H3_EXCESSIVE_LOAD |
+
+Every frame header is checked before its payload is awaited. Frame types that
+are never allowed, and known frames with an impossible or oversized length,
+are rejected from the header alone, so the caller holds at most 16 KiB of an
+unfinished control frame. Unknown frame types (including GREASE) are skipped
+as their bytes arrive: `processControlBytes` counts them as consumed, and
+`control_skip_remaining` tracks the rest of the payload across calls. Unknown
+setting identifiers are ignored. The checks assume the peer is a
+client; direction checks for a client-side connection (for example, rejecting
+MAX_PUSH_ID from a server) come with client mode.
+
 ### Server Layer
 
 The server layer is protocol-agnostic. Handlers have no knowledge of QUIC

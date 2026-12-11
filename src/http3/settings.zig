@@ -7,6 +7,9 @@
 // Rules (RFC 9114 §7.2.4):
 //  - Unknown identifiers MUST be ignored.
 //  - Duplicate identifiers are a connection error (H3_SETTINGS_ERROR).
+//  - Identifiers reserved from HTTP/2 (0x00, 0x02, 0x03, 0x04, 0x05) are a
+//    connection error (H3_SETTINGS_ERROR) — §7.2.4.1, §11.2.2.
+//  - A payload that ends inside a pair is malformed (H3_FRAME_ERROR) — §7.1.
 //  - SETTINGS MUST NOT be sent on request or push streams.
 //
 // Known identifiers:
@@ -22,6 +25,14 @@ pub const SettingId = struct {
     pub const qpack_max_table_capacity: u64 = 0x01;
     pub const max_field_section_size: u64 = 0x06;
     pub const qpack_blocked_streams: u64 = 0x07;
+
+    /// True for the HTTP/2 setting identifiers reserved in HTTP/3:
+    /// 0x00 (reserved in HTTP/2 too), SETTINGS_ENABLE_PUSH 0x02,
+    /// SETTINGS_MAX_CONCURRENT_STREAMS 0x03, SETTINGS_INITIAL_WINDOW_SIZE 0x04
+    /// and SETTINGS_MAX_FRAME_SIZE 0x05 — RFC 9114 §7.2.4.1, §11.2.2.
+    pub fn isReservedHttp2(id: u64) bool {
+        return id <= 0x05 and id != qpack_max_table_capacity;
+    }
 };
 
 /// Parsed SETTINGS parameters.
@@ -48,6 +59,19 @@ pub const Error = error{
     Overflow,
 };
 
+/// Errors from decoding a received SETTINGS payload.
+pub const DecodeError = error{
+    /// The payload ends in the middle of an (identifier, value) pair.
+    /// Connection error H3_FRAME_ERROR.
+    Incomplete,
+    /// A setting identifier appears more than once.
+    /// Connection error H3_SETTINGS_ERROR.
+    DuplicateSetting,
+    /// A setting identifier reserved from HTTP/2 was sent.
+    /// Connection error H3_SETTINGS_ERROR.
+    ReservedSetting,
+};
+
 /// Encode the SETTINGS payload (without frame header) into `buf`.
 /// Encodes only the settings that differ from their defaults.
 /// Returns bytes written.
@@ -72,8 +96,13 @@ pub fn encodePayload(settings: Settings, buf: []u8) Error!usize {
 
 /// Decode a SETTINGS payload (without frame header) from `payload`.
 /// Unknown identifiers are silently ignored.
-/// Returns error.DuplicateSetting if any identifier appears more than once.
-pub fn decodePayload(payload: []const u8) Error!Settings {
+/// Returns error.DuplicateSetting if a known identifier appears more than
+/// once, error.ReservedSetting for an identifier reserved from HTTP/2, and
+/// error.Incomplete if the payload ends inside a pair.
+///
+/// Duplicate *unknown* identifiers are not detected: RFC 9114 §7.2.4 makes
+/// that a MAY, and tracking them would need storage proportional to the frame.
+pub fn decodePayload(payload: []const u8) DecodeError!Settings {
     var settings = Settings{};
     var seen_qpack_max: bool = false;
     var seen_max_field: bool = false;
@@ -86,6 +115,8 @@ pub fn decodePayload(payload: []const u8) Error!Settings {
 
         const val_r = varint.decode(payload[pos..]) catch return error.Incomplete;
         pos += val_r.consumed;
+
+        if (SettingId.isReservedHttp2(id_r.value)) return error.ReservedSetting;
 
         switch (id_r.value) {
             SettingId.qpack_max_table_capacity => {
@@ -211,4 +242,45 @@ test "encodeFrame: empty settings frame" {
     try std2.testing.expectEqual(@as(usize, 2), n);
     try std2.testing.expectEqual(@as(u8, 0x04), buf[0]); // SETTINGS type
     try std2.testing.expectEqual(@as(u8, 0x00), buf[1]); // payload length = 0
+}
+
+test "decodePayload: HTTP/2 setting identifiers are rejected (RFC 9114 §7.2.4.1)" {
+    const std2 = @import("std");
+    for ([_]u64{ 0x00, 0x02, 0x03, 0x04, 0x05 }) |id| {
+        var buf: [16]u8 = undefined;
+        var pos: usize = 0;
+        pos += try varint.encode(buf[pos..], id);
+        pos += try varint.encode(buf[pos..], 1);
+        try std2.testing.expectError(error.ReservedSetting, decodePayload(buf[0..pos]));
+    }
+}
+
+test "decodePayload: reserved identifier after valid ones is still rejected" {
+    const std2 = @import("std");
+    var buf: [16]u8 = undefined;
+    var pos: usize = 0;
+    pos += try varint.encode(buf[pos..], SettingId.qpack_max_table_capacity);
+    pos += try varint.encode(buf[pos..], 4096);
+    pos += try varint.encode(buf[pos..], 0x02); // SETTINGS_ENABLE_PUSH
+    pos += try varint.encode(buf[pos..], 0);
+    try std2.testing.expectError(error.ReservedSetting, decodePayload(buf[0..pos]));
+}
+
+test "SettingId.isReservedHttp2: only 0x00 and 0x02-0x05" {
+    const std2 = @import("std");
+    var id: u64 = 0;
+    while (id < 0x40) : (id += 1) {
+        const expected = id == 0x00 or (id >= 0x02 and id <= 0x05);
+        try std2.testing.expectEqual(expected, SettingId.isReservedHttp2(id));
+    }
+}
+
+test "decodePayload: payload ending inside a pair is Incomplete" {
+    const std2 = @import("std");
+    // Identifier with no value.
+    const no_value = [_]u8{@intCast(SettingId.max_field_section_size)};
+    try std2.testing.expectError(error.Incomplete, decodePayload(&no_value));
+    // Identifier, then a 2-byte varint value cut short.
+    const short_value = [_]u8{ @intCast(SettingId.max_field_section_size), 0x40 };
+    try std2.testing.expectError(error.Incomplete, decodePayload(&short_value));
 }
