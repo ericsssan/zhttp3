@@ -50,6 +50,27 @@ pub const Config = struct {
     max_header_fields: usize = 64,
     /// Scratch buffer size for QPACK Huffman-decoded strings (per request).
     max_header_string_buf: usize = 4096,
+    /// Largest encoded QPACK header block, the payload of the request's first
+    /// HEADERS frame, that `processRequest` accepts. A larger one fails with
+    /// `error.HeaderBlockTooLarge`, checked from the frame header before the
+    /// block has arrived, so a peer cannot keep the caller buffering one.
+    max_request_header_block: usize = 16 * 1024,
+    /// Largest request body, summed over every DATA frame, that
+    /// `processRequest` accepts; a larger one fails with `error.BodyTooLarge`.
+    /// A body split across several DATA frames is joined in a scratch buffer
+    /// of this size held in the Connection, so this is also its memory cost.
+    max_request_body_size: usize = 64 * 1024,
+    /// Largest number of request-stream bytes `processRequest` reads and
+    /// discards: the payloads of unknown or reserved frame types and of the
+    /// trailer section, plus the type and length fields of every frame after
+    /// the first HEADERS frame. They must be buffered whole like the body, so
+    /// they are bounded too; over this, `error.SkippedFramesTooLarge`.
+    ///
+    /// DATA frame headers count here as well (2 bytes or more each), so the
+    /// number of DATA frames per request is bounded: a body sent as 1-byte
+    /// DATA frames fails at about max_request_skipped_size / 2 bytes (8 KiB
+    /// with the defaults). Raise this if clients send many small frames.
+    max_request_skipped_size: usize = 16 * 1024,
 };
 
 /// Upper bound for `Config.max_header_fields`: every regular field of a request
@@ -68,6 +89,18 @@ const max_push_promise_fields = server_types.MAX_HEADERS + 2;
 pub const Error = error{
     /// Input buffer is truncated or payload is incomplete.
     Incomplete,
+    /// The request's HEADERS frame declares a header block longer than
+    /// Config.max_request_header_block. The caller may respond 431 (Request
+    /// Header Fields Too Large) or reset the stream — RFC 9114 §4.2.2.
+    HeaderBlockTooLarge,
+    /// The request body is larger than Config.max_request_body_size. The
+    /// caller may respond 413 (Content Too Large) or reset the stream with
+    /// H3_REQUEST_REJECTED or H3_EXCESSIVE_LOAD — RFC 9114 §8.1.
+    BodyTooLarge,
+    /// The unknown frames, trailers and frame headers on a request stream add
+    /// up to more than Config.max_request_skipped_size. The caller may close the
+    /// connection with H3_EXCESSIVE_LOAD — RFC 9114 §10.5.
+    SkippedFramesTooLarge,
     /// Output buffer is too small.
     BufferTooSmall,
     /// A varint value is out of range.
@@ -153,6 +186,27 @@ fn payloadEnd(buf_len: usize, payload_start: usize, payload_len: u64) ?usize {
     return payload_start + @as(usize, @intCast(payload_len));
 }
 
+/// Frame types a client must not send on a request stream; receiving one is
+/// a connection error of type H3_FRAME_UNEXPECTED — RFC 9114 §7.2.
+fn isForbiddenOnRequestStream(frame_type: u64) bool {
+    return switch (frame_type) {
+        // Control-stream frames — §7.2.3, §7.2.4, §7.2.6, §7.2.7.
+        frame.FrameType.cancel_push,
+        frame.FrameType.settings,
+        frame.FrameType.goaway,
+        frame.FrameType.max_push_id,
+        // Only a server sends PUSH_PROMISE — §7.2.5.
+        frame.FrameType.push_promise,
+        // Reserved from HTTP/2 — §7.2.8.
+        0x02, // PRIORITY
+        0x06, // PING
+        0x08, // WINDOW_UPDATE
+        0x09, // CONTINUATION
+        => true,
+        else => false,
+    };
+}
+
 // ----------------------------------------------------------------------------
 // Connection
 // ----------------------------------------------------------------------------
@@ -203,6 +257,9 @@ pub fn Connection(comptime cfg: Config) type {
 
         req_fields: [cfg.max_header_fields]QpackField = undefined,
         req_strings: [cfg.max_header_string_buf]u8 = undefined,
+        /// Joined request body when it spans more than one non-empty DATA
+        /// frame. A body in a single frame is passed as a slice of the input.
+        req_body: [cfg.max_request_body_size]u8 = undefined,
 
         // ---- Lifecycle ------------------------------------------------------
 
@@ -371,8 +428,32 @@ pub fn Connection(comptime cfg: Config) type {
 
         /// Process a complete request stream buffer.
         ///
-        /// in_buf: raw bytes of the request stream — HEADERS frame (required)
-        ///         followed by zero or more DATA frames.
+        /// in_buf: raw bytes of the request stream — RFC 9114 §4.1: a HEADERS
+        ///         frame, zero or more DATA frames, and an optional trailing
+        ///         HEADERS frame (trailer section). Frames of unknown type
+        ///         may appear anywhere and are skipped (§9). The handler gets
+        ///         the payloads of every DATA frame joined in order. Trailers
+        ///         are accepted but not passed to the handler.
+        ///
+        /// Errors, all returned before the handler runs:
+        ///   Incomplete     in_buf ends partway through a frame, or holds no
+        ///                  HEADERS frame yet.
+        ///   UnexpectedFrame  a frame not allowed on a request stream
+        ///                  (CANCEL_PUSH, SETTINGS, PUSH_PROMISE, GOAWAY,
+        ///                  MAX_PUSH_ID, or an HTTP/2 type 0x02/0x06/0x08/0x09),
+        ///                  DATA before HEADERS, or DATA or HEADERS after the
+        ///                  trailers. A connection error of type
+        ///                  H3_FRAME_UNEXPECTED — §4.1, §7.2.
+        ///   HeaderBlockTooLarge  the first HEADERS frame is longer than
+        ///                  Config.max_request_header_block.
+        ///   BodyTooLarge   the DATA payloads add up to more than
+        ///                  Config.max_request_body_size.
+        ///   SkippedFramesTooLarge  the unknown frames, trailers and frame
+        ///                  headers add up to more than
+        ///                  Config.max_request_skipped_size.
+        /// Frame types and all three size limits are checked from each frame
+        /// header, before its payload has to be present, so a peer cannot
+        /// keep the caller buffering with a huge declared length on any frame.
         ///
         /// out_buf: destination for response stream bytes.  Written in order:
         ///         PUSH_PROMISE frames (one per queued push, if any)
@@ -388,12 +469,10 @@ pub fn Connection(comptime cfg: Config) type {
             out_buf: []u8,
             handler: Handler,
         ) Error!usize {
-            // -- 1. Parse HEADERS frame ---------------------------------------
-            const hdr = frame.parseHeader(in_buf) catch return error.Incomplete;
-            if (hdr.frame_type != frame.FrameType.headers) return error.UnexpectedFrame;
-            const header_block_start = hdr.header_len;
-            const header_block_end = payloadEnd(in_buf.len, header_block_start, hdr.payload_len) orelse
-                return error.Incomplete;
+            // -- 1. Walk the frames: HEADERS block, body, trailers -----------
+            const msg = try self.parseRequestFrames(in_buf);
+            const header_block_start = msg.header_block_start;
+            const header_block_end = msg.header_block_end;
 
             // -- 2. QPACK-decode the header block (static-only) ---------------
             const field_count = qpack_dec.decode(
@@ -430,16 +509,8 @@ pub fn Connection(comptime cfg: Config) type {
                 // :scheme, :authority — consumed by HTTP/3 framing, not passed to handler
             }
 
-            // -- 4. Read optional DATA frames (request body) ------------------
-            var body_pos: usize = header_block_end;
-            while (body_pos < in_buf.len) {
-                const data_hdr = frame.parseHeader(in_buf[body_pos..]) catch break;
-                if (data_hdr.frame_type != frame.FrameType.data) break;
-                const data_start = body_pos + data_hdr.header_len;
-                const data_end = payloadEnd(in_buf.len, data_start, data_hdr.payload_len) orelse break;
-                req.body = in_buf[data_start..data_end]; // last DATA frame wins
-                body_pos = data_end;
-            }
+            // -- 4. Request body: every DATA payload, joined in order ---------
+            req.body = msg.body;
 
             // -- 5. Dispatch to handler ---------------------------------------
             var res: Response = .{};
@@ -502,6 +573,110 @@ pub fn Connection(comptime cfg: Config) type {
             }
 
             return out_pos;
+        }
+
+        /// Where the parts of a request stream are, as found by
+        /// `parseRequestFrames`.
+        const RequestFrames = struct {
+            /// The QPACK header block of the first HEADERS frame, in_buf[start..end].
+            header_block_start: usize,
+            header_block_end: usize,
+            /// Every DATA payload joined in order: a slice of in_buf when at
+            /// most one DATA frame is non-empty, otherwise of `req_body`.
+            body: []const u8,
+        };
+
+        /// Walk every frame of a request stream — RFC 9114 §4.1, §7.2, §9.
+        /// See `processRequest` for the rules and errors.
+        fn parseRequestFrames(self: *Self, in_buf: []const u8) Error!RequestFrames {
+            var header_block: ?[2]usize = null;
+            var seen_trailers = false;
+            var body: []const u8 = "";
+            // True once `body` points into req_body rather than in_buf.
+            var body_joined = false;
+            // Bytes read and dropped: the payloads of unknown frames and
+            // trailers, and the type and length fields of every frame except
+            // the request's HEADERS frame. Counting frame headers stops a peer
+            // from sending empty frames without limit.
+            var skipped: usize = 0;
+
+            var pos: usize = 0;
+            while (pos < in_buf.len) {
+                const hdr = frame.parseHeader(in_buf[pos..]) catch return error.Incomplete;
+
+                // Checks that need only the frame header.
+                const is_request_headers = hdr.frame_type == frame.FrameType.headers and
+                    header_block == null;
+                switch (hdr.frame_type) {
+                    frame.FrameType.headers => {
+                        if (seen_trailers) return error.UnexpectedFrame;
+                        // Compared as u64 so a wire length is never cast down.
+                        if (is_request_headers and hdr.payload_len > cfg.max_request_header_block)
+                            return error.HeaderBlockTooLarge;
+                    },
+                    frame.FrameType.data => {
+                        if (header_block == null or seen_trailers) return error.UnexpectedFrame;
+                        // body.len <= max_request_body_size, so no underflow;
+                        // compared as u64 so a wire length is never cast down.
+                        if (hdr.payload_len > cfg.max_request_body_size - body.len)
+                            return error.BodyTooLarge;
+                    },
+                    else => {
+                        if (isForbiddenOnRequestStream(hdr.frame_type)) return error.UnexpectedFrame;
+                        // Any other type is unknown or reserved: skipped (§9).
+                    },
+                }
+                // header_len <= 16 and payload_len < 2^62: no u64 overflow.
+                const dropped: u64 = if (is_request_headers)
+                    0
+                else if (hdr.frame_type == frame.FrameType.data)
+                    hdr.header_len
+                else
+                    hdr.header_len + hdr.payload_len;
+                // skipped <= max_request_skipped_size; compared as u64 (#2).
+                if (dropped > cfg.max_request_skipped_size - skipped)
+                    return error.SkippedFramesTooLarge;
+                skipped += @intCast(dropped);
+
+                const payload_start = pos + hdr.header_len;
+                const payload_end = payloadEnd(in_buf.len, payload_start, hdr.payload_len) orelse
+                    return error.Incomplete;
+                const payload = in_buf[payload_start..payload_end];
+
+                switch (hdr.frame_type) {
+                    frame.FrameType.headers => {
+                        if (header_block == null) {
+                            header_block = .{ payload_start, payload_end };
+                        } else {
+                            // Trailer section. Request has no field for it, so
+                            // it is skipped without QPACK decoding: malformed
+                            // trailers, pseudo-header fields included, are
+                            // accepted silently. When Request gains a trailers
+                            // field, decode and validate them here — RFC 9114
+                            // §4.1.2 makes such a message malformed.
+                            seen_trailers = true;
+                        }
+                    },
+                    frame.FrameType.data => if (payload.len > 0) {
+                        if (body.len == 0) {
+                            body = payload; // zero-copy while there is one chunk
+                        } else {
+                            if (!body_joined) {
+                                @memcpy(self.req_body[0..body.len], body);
+                                body_joined = true;
+                            }
+                            const new_len = body.len + payload.len;
+                            @memcpy(self.req_body[body.len..new_len], payload);
+                            body = self.req_body[0..new_len];
+                        }
+                    },
+                    else => {},
+                }
+                pos = payload_end;
+            }
+
+            const hb = header_block orelse return error.Incomplete;
+            return .{ .header_block_start = hb[0], .header_block_end = hb[1], .body = body };
         }
 
         // ---- Server push ----------------------------------------------------
@@ -1487,14 +1662,15 @@ test "Connection.buildPushPromise: Headers.len past MAX_HEADERS returns BufferTo
     try std.testing.expectError(error.BufferTooSmall, conn.buildPushPromise(1, &p, &buf));
 }
 
-test "Connection.processRequest: HEADERS length beyond input returns Incomplete (#2)" {
+test "Connection.processRequest: 2^62-1 HEADERS length is rejected without overflow (#2)" {
     // HEADERS frame claiming a 2^62-1 byte payload. The length used to be
     // @intCast to usize before being compared, which panics on 32-bit targets.
+    // It is now refused from the frame header by max_request_header_block (#6).
     var conn: DefaultConn = .{};
     var in_buf: [16]u8 = undefined;
     const n = try frame.writeHeader(&in_buf, frame.FrameType.headers, (1 << 62) - 1);
     var out_buf: [512]u8 = undefined;
-    try std.testing.expectError(error.Incomplete, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
+    try std.testing.expectError(error.HeaderBlockTooLarge, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
 }
 
 test "Connection.processControlBytes: 2^62-1 frame length is rejected without overflow (#2)" {
@@ -1505,4 +1681,457 @@ test "Connection.processControlBytes: 2^62-1 frame length is rejected without ov
     const n = try frame.writeHeader(&buf, frame.FrameType.settings, (1 << 62) - 1);
     try std.testing.expectError(error.SettingsTooLarge, conn.processControlBytes(buf[0..n]));
     try std.testing.expect(!conn.peer_settings_received);
+}
+
+// ---- Regression tests: request-stream frame handling (#6) ------------------
+
+/// Appends HTTP/3 frames to a fixed buffer for request-stream tests.
+const FrameWriter = struct {
+    buf: []u8,
+    pos: usize = 0,
+
+    fn add(w: *FrameWriter, frame_type: u64, payload: []const u8) !void {
+        w.pos += try frame.writeHeader(w.buf[w.pos..], frame_type, payload.len);
+        @memcpy(w.buf[w.pos..][0..payload.len], payload);
+        w.pos += payload.len;
+    }
+
+    /// A HEADERS frame carrying :method, :path, :scheme and :authority.
+    fn addRequestHeaders(w: *FrameWriter, method: []const u8, path: []const u8) !void {
+        const fields = [_]QpackField{
+            .{ .name = ":method", .value = method },
+            .{ .name = ":path", .value = path },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = "host" },
+        };
+        var block: [256]u8 = undefined;
+        const n = try qpack_enc.encode(&fields, &block, null);
+        try w.add(frame.FrameType.headers, block[0..n]);
+    }
+
+    /// A trailing HEADERS frame (trailer section) with one field.
+    fn addTrailers(w: *FrameWriter, name: []const u8, value: []const u8) !void {
+        const fields = [_]QpackField{.{ .name = name, .value = value }};
+        var block: [256]u8 = undefined;
+        const n = try qpack_enc.encode(&fields, &block, null);
+        try w.add(frame.FrameType.headers, block[0..n]);
+    }
+
+    fn bytes(w: *const FrameWriter) []const u8 {
+        return w.buf[0..w.pos];
+    }
+};
+
+/// Reserved "grease" frame type 0x1f * N + 0x21 — RFC 9114 §7.2.8.
+fn greaseFrameType(n: u64) u64 {
+    return 0x1f * n + 0x21;
+}
+
+/// Records the request body the handler saw.
+const BodyCapture = struct {
+    var calls: usize = 0;
+    var body: [256]u8 = undefined;
+    var body_len: usize = 0;
+
+    fn reset() void {
+        calls = 0;
+        body_len = 0;
+    }
+
+    fn h(req: *const Request, res: *Response) void {
+        calls += 1;
+        body_len = @min(req.body.len, body.len);
+        @memcpy(body[0..body_len], req.body[0..body_len]);
+        res.status = 200;
+    }
+
+    fn seen() []const u8 {
+        return body[0..body_len];
+    }
+};
+
+test "Connection.processRequest: body split across three DATA frames is joined (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "hello, ");
+    try w.add(frame.FrameType.data, "multi-frame ");
+    try w.add(frame.FrameType.data, "world");
+
+    var out_buf: [512]u8 = undefined;
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+    try std.testing.expectEqualStrings("hello, multi-frame world", BodyCapture.seen());
+}
+
+test "Connection.processRequest: multi-frame body is echoed back whole (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("POST", "/echo");
+    try w.add(frame.FrameType.data, "abc");
+    try w.add(frame.FrameType.data, ""); // empty DATA frames are legal
+    try w.add(frame.FrameType.data, "def");
+
+    var out_buf: [512]u8 = undefined;
+    const out_len = try conn.processRequest(w.bytes(), &out_buf, echoBodyHandler);
+    const h_hdr = try frame.parseHeader(out_buf[0..out_len]);
+    const headers_end = h_hdr.header_len + @as(usize, @intCast(h_hdr.payload_len));
+    const d_hdr = try frame.parseHeader(out_buf[headers_end..out_len]);
+    const data_start = headers_end + d_hdr.header_len;
+    try std.testing.expectEqualStrings("abcdef", out_buf[data_start..out_len]);
+}
+
+test "Connection.processRequest: unknown and grease frames are skipped (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    // Unknown frames may come before, between and after the message frames
+    // — RFC 9114 §4.1, §9.
+    try w.add(greaseFrameType(0), "before headers");
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "one ");
+    try w.add(greaseFrameType(1), "grease");
+    try w.add(frame.FrameType.data, "two ");
+    try w.add(greaseFrameType(0x1234_5678), ""); // 8-byte type varint, empty payload
+    try w.add(0x2f, "unassigned type");
+    try w.add(frame.FrameType.data, "three");
+    try w.add(greaseFrameType(7), "after body");
+
+    var out_buf: [512]u8 = undefined;
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+    try std.testing.expectEqualStrings("one two three", BodyCapture.seen());
+}
+
+test "Connection.processRequest: HEADERS, DATA, trailing HEADERS (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "part 1, ");
+    try w.add(frame.FrameType.data, "part 2");
+    try w.add(greaseFrameType(2), "x");
+    try w.addTrailers("x-checksum", "abc123");
+    try w.add(greaseFrameType(3), "unknown frames may follow trailers");
+
+    var out_buf: [512]u8 = undefined;
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+    try std.testing.expectEqualStrings("part 1, part 2", BodyCapture.seen());
+}
+
+test "Connection.processRequest: trailers with no body (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("GET", "/");
+    try w.addTrailers("x-trailer", "v");
+
+    var out_buf: [512]u8 = undefined;
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+    try std.testing.expectEqualStrings("", BodyCapture.seen());
+}
+
+test "Connection.processRequest: DATA or HEADERS after trailers is FRAME_UNEXPECTED (#6)" {
+    var conn: DefaultConn = .{};
+    var out_buf: [512]u8 = undefined;
+    for ([_]u64{ frame.FrameType.data, frame.FrameType.headers }) |late| {
+        var in_buf: [512]u8 = undefined;
+        var w: FrameWriter = .{ .buf = &in_buf };
+        try w.addRequestHeaders("POST", "/upload");
+        try w.add(frame.FrameType.data, "body");
+        try w.addTrailers("x-trailer", "v");
+        if (late == frame.FrameType.headers) {
+            try w.addTrailers("x-again", "v");
+        } else {
+            try w.add(late, "late");
+        }
+
+        BodyCapture.reset();
+        try std.testing.expectError(
+            error.UnexpectedFrame,
+            conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+        );
+        try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+    }
+}
+
+test "Connection.processRequest: DATA before HEADERS is FRAME_UNEXPECTED (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.add(greaseFrameType(0), "");
+    try w.add(frame.FrameType.data, "too early");
+    try w.addRequestHeaders("POST", "/upload");
+
+    var out_buf: [512]u8 = undefined;
+    BodyCapture.reset();
+    try std.testing.expectError(error.UnexpectedFrame, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+}
+
+test "Connection.processRequest: frames not allowed on a request stream are FRAME_UNEXPECTED (#6)" {
+    // CANCEL_PUSH, SETTINGS, PUSH_PROMISE (client-sent), GOAWAY, MAX_PUSH_ID,
+    // and the HTTP/2 types PRIORITY, PING, WINDOW_UPDATE, CONTINUATION —
+    // RFC 9114 §7.2.3–§7.2.8.
+    const forbidden = [_]u64{ 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d };
+    var conn: DefaultConn = .{};
+    var out_buf: [512]u8 = undefined;
+    for (forbidden) |t| {
+        for ([_]bool{ false, true }) |before_headers| {
+            var in_buf: [512]u8 = undefined;
+            var w: FrameWriter = .{ .buf = &in_buf };
+            if (before_headers) try w.add(t, "\x00");
+            try w.addRequestHeaders("POST", "/upload");
+            try w.add(frame.FrameType.data, "body");
+            if (!before_headers) try w.add(t, "\x00");
+
+            BodyCapture.reset();
+            try std.testing.expectError(
+                error.UnexpectedFrame,
+                conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+            );
+            try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+        }
+    }
+}
+
+test "Connection.processRequest: forbidden frame is rejected from its header alone (#6)" {
+    // A SETTINGS frame announcing a huge payload must not be waited for.
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("GET", "/");
+    w.pos += try frame.writeHeader(in_buf[w.pos..], frame.FrameType.settings, 1 << 40);
+
+    var out_buf: [512]u8 = undefined;
+    try std.testing.expectError(error.UnexpectedFrame, conn.processRequest(w.bytes(), &out_buf, okHandler));
+}
+
+test "Connection.processRequest: truncated final frame returns Incomplete (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "first ");
+    try w.add(frame.FrameType.data, "second");
+    var out_buf: [512]u8 = undefined;
+
+    // Cut inside the last DATA payload, and inside its frame header.
+    const full = w.bytes();
+    for ([_]usize{ 1, 7 }) |cut| {
+        BodyCapture.reset();
+        try std.testing.expectError(
+            error.Incomplete,
+            conn.processRequest(full[0 .. full.len - cut], &out_buf, BodyCapture.h),
+        );
+        try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+    }
+
+    // A truncated unknown frame is just as incomplete.
+    try w.add(greaseFrameType(4), "grease payload");
+    BodyCapture.reset();
+    try std.testing.expectError(
+        error.Incomplete,
+        conn.processRequest(w.bytes()[0 .. w.pos - 3], &out_buf, BodyCapture.h),
+    );
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+}
+
+test "Connection.processRequest: no HEADERS frame returns Incomplete (#6)" {
+    var conn: DefaultConn = .{};
+    var in_buf: [64]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    var out_buf: [512]u8 = undefined;
+    try std.testing.expectError(error.Incomplete, conn.processRequest(w.bytes(), &out_buf, okHandler));
+    try w.add(greaseFrameType(0), "only grease");
+    try std.testing.expectError(error.Incomplete, conn.processRequest(w.bytes(), &out_buf, okHandler));
+}
+
+test "Connection.processRequest: body at max_request_body_size is accepted (#6)" {
+    var conn: Connection(.{ .max_request_body_size = 8 }) = .{};
+    var out_buf: [512]u8 = undefined;
+
+    // Exactly the limit, in one frame and in several.
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "12345678");
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqualStrings("12345678", BodyCapture.seen());
+
+    w.pos = 0;
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "123");
+    try w.add(frame.FrameType.data, "45");
+    try w.add(frame.FrameType.data, "678");
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqualStrings("12345678", BodyCapture.seen());
+}
+
+test "Connection.processRequest: body over max_request_body_size returns BodyTooLarge (#6)" {
+    var conn: Connection(.{ .max_request_body_size = 8 }) = .{};
+    var out_buf: [512]u8 = undefined;
+
+    const cases = [_][]const []const u8{
+        &.{"123456789"}, // one frame over the limit
+        &.{ "1234", "5678", "9" }, // the third frame crosses it
+    };
+    for (cases) |chunks| {
+        var in_buf: [512]u8 = undefined;
+        var w: FrameWriter = .{ .buf = &in_buf };
+        try w.addRequestHeaders("POST", "/upload");
+        for (chunks) |c| try w.add(frame.FrameType.data, c);
+
+        BodyCapture.reset();
+        try std.testing.expectError(
+            error.BodyTooLarge,
+            conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+        );
+        try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+    }
+}
+
+test "Connection.processRequest: oversized DATA frame is rejected from its header alone (#6)" {
+    // The caller must not be told to keep buffering (Incomplete) a body that
+    // can never be accepted: the limit is checked against the frame's
+    // declared length before its payload arrives. 2^62-1 also checks that the
+    // length is compared without a usize cast (32-bit targets, #2).
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "small");
+    w.pos += try frame.writeHeader(in_buf[w.pos..], frame.FrameType.data, (1 << 62) - 1);
+
+    var out_buf: [512]u8 = undefined;
+    try std.testing.expectError(error.BodyTooLarge, conn.processRequest(w.bytes(), &out_buf, okHandler));
+}
+
+test "Connection.processRequest: default request size limits (#6)" {
+    try std.testing.expectEqual(@as(usize, 64 * 1024), (Config{}).max_request_body_size);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), (Config{}).max_request_skipped_size);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), (Config{}).max_request_header_block);
+}
+
+test "Connection.processRequest: unknown frames and trailers are bounded by max_request_skipped_size (#6)" {
+    // Counted: grease (2-byte header + 10), the DATA frame header (2), and
+    // grease (3-byte header + 6) = 23. The request's HEADERS frame is free.
+    var conn: Connection(.{ .max_request_skipped_size = 23 }) = .{};
+    var out_buf: [512]u8 = undefined;
+
+    // Exactly the limit.
+    var in_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.add(greaseFrameType(0), "0123456789");
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "body");
+    try w.add(greaseFrameType(1), "abcdef");
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqualStrings("body", BodyCapture.seen());
+
+    // One more frame is over.
+    try w.add(greaseFrameType(2), "x");
+    BodyCapture.reset();
+    try std.testing.expectError(
+        error.SkippedFramesTooLarge,
+        conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+    );
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+
+    // Trailers count toward the same limit.
+    w.pos = 0;
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(greaseFrameType(0), "0123456789");
+    try w.addTrailers("x-checksum", "abc123");
+    try std.testing.expectError(
+        error.SkippedFramesTooLarge,
+        conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+    );
+}
+
+test "Connection.processRequest: huge unknown frame or trailers rejected from the header alone (#6)" {
+    // Skipping unknown frames must not let a peer keep the caller buffering
+    // (Incomplete) without bound. 2^62-1 also checks the length is compared
+    // without a usize cast (32-bit targets, #2).
+    var conn: DefaultConn = .{};
+    var out_buf: [512]u8 = undefined;
+    for ([_]u64{ greaseFrameType(5), frame.FrameType.headers }) |t| {
+        var in_buf: [512]u8 = undefined;
+        var w: FrameWriter = .{ .buf = &in_buf };
+        try w.addRequestHeaders("POST", "/upload");
+        try w.add(frame.FrameType.data, "body");
+        w.pos += try frame.writeHeader(in_buf[w.pos..], t, (1 << 62) - 1);
+        try std.testing.expectError(
+            error.SkippedFramesTooLarge,
+            conn.processRequest(w.bytes(), &out_buf, okHandler),
+        );
+    }
+}
+
+test "Connection.processRequest: floods of empty frames are bounded (#6)" {
+    // An empty frame carries no payload, but its frame header is still read
+    // and dropped. 40 empty frames are 80 bytes of frame headers.
+    var conn: Connection(.{ .max_request_skipped_size = 64 }) = .{};
+    var out_buf: [512]u8 = undefined;
+    for ([_]u64{ greaseFrameType(0), frame.FrameType.data }) |t| {
+        var in_buf: [512]u8 = undefined;
+        var w: FrameWriter = .{ .buf = &in_buf };
+        try w.addRequestHeaders("POST", "/upload");
+        for (0..40) |_| try w.add(t, "");
+        BodyCapture.reset();
+        try std.testing.expectError(
+            error.SkippedFramesTooLarge,
+            conn.processRequest(w.bytes(), &out_buf, BodyCapture.h),
+        );
+        try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+    }
+}
+
+test "Connection.processRequest: header block over max_request_header_block, no payload yet (#6)" {
+    // The caller must not be told to keep buffering (Incomplete) a header
+    // block that can never be accepted: only the frame header is present.
+    var conn: Connection(.{ .max_request_header_block = 100 }) = .{};
+    var out_buf: [512]u8 = undefined;
+    var in_buf: [64]u8 = undefined;
+
+    for ([_]u64{ 101, 1 << 40 }) |declared| {
+        var w: FrameWriter = .{ .buf = &in_buf };
+        try w.add(greaseFrameType(0), ""); // the limit applies after skipped frames too
+        w.pos += try frame.writeHeader(in_buf[w.pos..], frame.FrameType.headers, declared);
+        try std.testing.expectError(
+            error.HeaderBlockTooLarge,
+            conn.processRequest(w.bytes(), &out_buf, okHandler),
+        );
+    }
+
+    // At the limit, a block still on its way is just Incomplete.
+    const n = try frame.writeHeader(&in_buf, frame.FrameType.headers, 100);
+    try std.testing.expectError(error.Incomplete, conn.processRequest(in_buf[0..n], &out_buf, okHandler));
+}
+
+test "Connection.processRequest: header block within max_request_header_block is accepted (#6)" {
+    var probe: [512]u8 = undefined;
+    var pw: FrameWriter = .{ .buf = &probe };
+    try pw.addRequestHeaders("GET", "/");
+    const block_len = pw.pos - (try frame.parseHeader(pw.bytes())).header_len;
+
+    var conn: Connection(.{ .max_request_header_block = 64 }) = .{};
+    try std.testing.expect(block_len <= 64);
+    var out_buf: [512]u8 = undefined;
+    _ = try conn.processRequest(pw.bytes(), &out_buf, okHandler);
+
+    var tight: Connection(.{ .max_request_header_block = 8 }) = .{};
+    try std.testing.expect(block_len > 8);
+    try std.testing.expectError(error.HeaderBlockTooLarge, tight.processRequest(pw.bytes(), &out_buf, okHandler));
 }
