@@ -70,6 +70,23 @@ exe.root_module.addImport("http3", b.dependency("zhttp3", .{}).module("http3"));
 # Link: -lzhttp3 -lzquic
 ```
 
+### Limits
+
+A peer cannot make zhttp3 buffer unbounded data. Every limit is checked from a
+length prefix, before the bytes it announces are held:
+
+| Limit | Default | Over the limit |
+|-------|---------|----------------|
+| Control-stream SETTINGS payload (`max_settings_payload_len`) | 16 KiB | `SettingsTooLarge` → H3_EXCESSIVE_LOAD |
+| GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
+| Unknown control-stream frames | skipped as they arrive | never buffered |
+| Request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` |
+| Request body (`Config.max_request_body_size`) | 64 KiB | `BodyTooLarge` |
+| Unknown frames + trailers per request (`Config.max_request_skipped_size`) | 16 KiB | `SkippedFramesTooLarge` |
+| Decoded request field section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge` |
+| Response / PUSH_PROMISE field section vs the peer's `max_field_section_size` | peer's setting | `PeerFieldSectionTooLarge` (not sent) |
+| QPACK encoder-stream name/value string vs table capacity (RFC 9204 §4.3) | table capacity | `StringTooLarge` → QPACK_ENCODER_STREAM_ERROR |
+
 ---
 
 ## Roadmap

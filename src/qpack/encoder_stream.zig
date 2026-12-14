@@ -30,7 +30,20 @@ pub const Error = error{
     InvalidIndex,
     /// Dynamic table operation failed (entry too large or capacity exceeded).
     TableError,
+    /// A name or value string declares a length larger than the dynamic
+    /// table capacity, so the entry could never fit. Rejected from the length
+    /// prefix, before the string is buffered (RFC 9204 §4.3.1, §4.3.2;
+    /// QPACK_ENCODER_STREAM_ERROR).
+    StringTooLarge,
 };
+
+/// Reject a string literal at `src` (8-bit-prefix form, H bit + 7-bit length)
+/// whose declared length exceeds `capacity`. Needs only the length prefix.
+fn checkStringLen(src: []const u8, capacity: usize) Error!void {
+    if (src.len == 0) return error.Incomplete;
+    const hdr = try int.decode(src, 7);
+    if (hdr.value > capacity) return error.StringTooLarge;
+}
 
 /// Process one encoder stream instruction from `buf`.
 ///
@@ -90,6 +103,7 @@ fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error
     };
 
     if (pos >= buf.len) return error.Incomplete;
+    try checkStringLen(buf[pos..], table.capacity);
     const val = try string.decode(buf[pos..], scratch[name_copy_len..]);
     pos += val.consumed;
 
@@ -104,6 +118,7 @@ fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) E
     const h_bit = (buf[0] >> 5) & 1;
     const name_len_r = try int.decode(buf, 5);
     var pos = name_len_r.consumed;
+    if (name_len_r.value > table.capacity) return error.StringTooLarge;
 
     // Compare against the remaining input before adding or casting:
     // name_len_r.value is attacker-controlled and may be up to 2^64-1.
@@ -121,6 +136,7 @@ fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) E
     } else name_raw;
 
     if (pos >= buf.len) return error.Incomplete;
+    try checkStringLen(buf[pos..], table.capacity);
     const val = try string.decode(buf[pos..], scratch[str_pos..]);
     pos += val.consumed;
 
@@ -260,7 +276,7 @@ test "processInstruction: static name index 2^64-1 returns InvalidIndex (#2)" {
     try std.testing.expectError(error.InvalidIndex, processInstruction(buf[0 .. n + 1], &t, &scratch));
 }
 
-test "processInstruction: literal name length 2^64-1 returns Incomplete (#2)" {
+test "processInstruction: literal name length 2^64-1 returns StringTooLarge (#2, #5)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
@@ -270,7 +286,7 @@ test "processInstruction: literal name length 2^64-1 returns Incomplete (#2)" {
     var buf: [16]u8 = undefined;
     const n = try int.encode(&buf, 5, std.math.maxInt(u64));
     buf[0] |= 0x40;
-    try std.testing.expectError(error.Incomplete, processInstruction(buf[0..n], &t, &scratch));
+    try std.testing.expectError(error.StringTooLarge, processInstruction(buf[0..n], &t, &scratch));
 }
 
 test "processInstruction: capacity 2^64-1 returns TableError (#2)" {
@@ -346,4 +362,30 @@ test "processInstruction: dynamic name ref with Huffman value and eviction (#3)"
 
     try std.testing.expectEqualStrings("x-first-header", t.get(2).?.name);
     try std.testing.expectEqualStrings("www.example.com", t.get(2).?.value);
+}
+
+// ---- String length limits (#5) ---------------------------------------------
+
+test "processInstruction: value length at capacity is buffered, one over is rejected (#5)" {
+    var data: [128]u8 = undefined;
+    var slots: [4]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 128);
+    var scratch: [128]u8 = undefined;
+    // Static name ref :path (index 1), value length 128 = 127 + 1 (0x7f 0x01), no bytes yet.
+    try std.testing.expectError(error.Incomplete, processInstruction(&[_]u8{ 0xc1, 0x7f, 0x01 }, &t, &scratch));
+    // Value length 129: rejected from the prefix alone.
+    try std.testing.expectError(error.StringTooLarge, processInstruction(&[_]u8{ 0xc1, 0x7f, 0x02 }, &t, &scratch));
+}
+
+test "processInstruction: literal name longer than capacity is rejected (#5)" {
+    var data: [64]u8 = undefined;
+    var slots: [4]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 64);
+    var scratch: [64]u8 = undefined;
+    // 01 H=0 [5-bit len]: 64 = 31 + 33 → 0x5f 0x21; 65 → 0x5f 0x22.
+    try std.testing.expectError(error.Incomplete, processInstruction(&[_]u8{ 0x5f, 0x21 }, &t, &scratch));
+    try std.testing.expectError(error.StringTooLarge, processInstruction(&[_]u8{ 0x5f, 0x22 }, &t, &scratch));
+    // Huge value length after a short literal name.
+    const huge = [_]u8{ 0x41, 'x', 0x7f, 0xff, 0xff, 0xff, 0xff, 0x0f };
+    try std.testing.expectError(error.StringTooLarge, processInstruction(&huge, &t, &scratch));
 }
