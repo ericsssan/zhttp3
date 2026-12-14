@@ -108,6 +108,8 @@ pub const Error = error{
     HeaderSectionTooLarge,
     /// A response or PUSH_PROMISE header section would exceed the peer's
     /// SETTINGS_MAX_FIELD_SECTION_SIZE, so it is not sent (RFC 9114 §4.2.2).
+    /// The caller chooses what to do, e.g. reset the stream with
+    /// H3_MESSAGE_ERROR.
     PeerFieldSectionTooLarge,
     /// Output buffer is too small.
     BufferTooSmall,
