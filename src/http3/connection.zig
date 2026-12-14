@@ -101,6 +101,16 @@ pub const Error = error{
     /// up to more than Config.max_request_skipped_size. The caller may close the
     /// connection with H3_EXCESSIVE_LOAD — RFC 9114 §10.5.
     SkippedFramesTooLarge,
+    /// The decoded request header section is larger than our advertised
+    /// SETTINGS_MAX_FIELD_SECTION_SIZE, measured as in RFC 9114 §4.2.2 (name +
+    /// value + 32 per field). The caller may respond 431 (Request Header
+    /// Fields Too Large) or reset the stream.
+    HeaderSectionTooLarge,
+    /// A response or PUSH_PROMISE header section would exceed the peer's
+    /// SETTINGS_MAX_FIELD_SECTION_SIZE, so it is not sent (RFC 9114 §4.2.2).
+    /// The caller chooses what to do, e.g. reset the stream with
+    /// H3_MESSAGE_ERROR.
+    PeerFieldSectionTooLarge,
     /// Output buffer is too small.
     BufferTooSmall,
     /// A varint value is out of range.
@@ -138,6 +148,17 @@ pub const Error = error{
     /// Shutdown state machine rejected the operation.
     ShutdownError,
 };
+
+/// Size of a field section as RFC 9114 §4.2.2 defines it: the length of each
+/// name and value plus 32 bytes of overhead per field. Saturates at u64 max.
+pub fn fieldSectionSize(fields: []const QpackField) u64 {
+    var total: u64 = 0;
+    for (fields) |f| {
+        const n = @as(u64, f.name.len) + @as(u64, f.value.len) + 32;
+        total = std.math.add(u64, total, n) catch return std.math.maxInt(u64);
+    }
+    return total;
+}
 
 /// Errors `processControlBytes` can return. Every one is a connection error:
 /// the transport closes the connection with `controlErrorCode(err)`.
@@ -484,6 +505,8 @@ pub fn Connection(comptime cfg: Config) type {
                 error.TooManyFields => error.TooManyHeaders,
                 else => error.InvalidHeaders,
             };
+            if (fieldSectionSize(self.req_fields[0..field_count]) > self.local_settings.max_field_section_size)
+                return error.HeaderSectionTooLarge;
 
             // -- 3. Build Request from decoded pseudo-headers + regular headers
             var req: Request = .{
@@ -551,6 +574,8 @@ pub fn Connection(comptime cfg: Config) type {
                 enc_fields[enc_count] = .{ .name = h.name, .value = h.value };
                 enc_count += 1;
             }
+            if (fieldSectionSize(enc_fields[0..enc_count]) > self.peer_settings.max_field_section_size)
+                return error.PeerFieldSectionTooLarge;
 
             const qpack_len = qpack_enc.encode(enc_fields[0..enc_count], &enc_buf, null) catch
                 return error.BufferTooSmall;
@@ -699,7 +724,7 @@ pub fn Connection(comptime cfg: Config) type {
         /// Encodes the push's :method, :path, and extra headers via QPACK
         /// (static-only).  Returns bytes written.
         pub fn buildPushPromise(
-            _: *const Self,
+            self: *const Self,
             push_id: u64,
             p: *const PushPromise,
             buf: []u8,
@@ -719,6 +744,8 @@ pub fn Connection(comptime cfg: Config) type {
                 enc_fields[enc_count] = .{ .name = h.name, .value = h.value };
                 enc_count += 1;
             }
+            if (fieldSectionSize(enc_fields[0..enc_count]) > self.peer_settings.max_field_section_size)
+                return error.PeerFieldSectionTooLarge;
 
             const qpack_len = qpack_enc.encode(enc_fields[0..enc_count], &enc_buf, null) catch
                 return error.BufferTooSmall;
@@ -2134,4 +2161,84 @@ test "Connection.processRequest: header block within max_request_header_block is
     var tight: Connection(.{ .max_request_header_block = 8 }) = .{};
     try std.testing.expect(block_len > 8);
     try std.testing.expectError(error.HeaderBlockTooLarge, tight.processRequest(pw.bytes(), &out_buf, okHandler));
+}
+
+// ---- Field section size (#5) ------------------------------------------------
+
+fn countingOkHandler(_: *const Request, res: *Response) void {
+    FieldSectionHandler.calls += 1;
+    res.status = 200;
+}
+const FieldSectionHandler = struct {
+    var calls: usize = 0;
+};
+
+fn requestFields() [4]QpackField {
+    return .{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "host" },
+    };
+}
+
+test "fieldSectionSize: name + value + 32 per field (RFC 9114 §4.2.2)" {
+    const f = requestFields();
+    // 7+3, 5+1, 7+5, 10+4 = 42, plus 4 * 32.
+    try std.testing.expectEqual(@as(u64, 42 + 128), fieldSectionSize(&f));
+}
+
+test "Connection.processRequest: header section at max_field_section_size is accepted (#5)" {
+    var conn: DefaultConn = .{};
+    const f = requestFields();
+    conn.init(.{ .max_field_section_size = fieldSectionSize(&f) });
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [512]u8 = undefined;
+    FieldSectionHandler.calls = 0;
+    _ = try conn.processRequest(in_buf[0..in_len], &out_buf, countingOkHandler);
+    try std.testing.expectEqual(@as(usize, 1), FieldSectionHandler.calls);
+}
+
+test "Connection.processRequest: header section one byte over max_field_section_size is rejected (#5)" {
+    var conn: DefaultConn = .{};
+    const f = requestFields();
+    conn.init(.{ .max_field_section_size = fieldSectionSize(&f) - 1 });
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [512]u8 = undefined;
+    FieldSectionHandler.calls = 0;
+    try std.testing.expectError(
+        error.HeaderSectionTooLarge,
+        conn.processRequest(in_buf[0..in_len], &out_buf, countingOkHandler),
+    );
+    try std.testing.expectEqual(@as(usize, 0), FieldSectionHandler.calls);
+}
+
+test "Connection.processRequest: response within / over peer max_field_section_size (#5)" {
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [512]u8 = undefined;
+    // Response section is just ":status: 200" = 7 + 3 + 32 = 42.
+    var ok: DefaultConn = .{};
+    ok.peer_settings.max_field_section_size = 42;
+    _ = try ok.processRequest(in_buf[0..in_len], &out_buf, countingOkHandler);
+
+    var tight: DefaultConn = .{};
+    tight.peer_settings.max_field_section_size = 41;
+    try std.testing.expectError(
+        error.PeerFieldSectionTooLarge,
+        tight.processRequest(in_buf[0..in_len], &out_buf, countingOkHandler),
+    );
+}
+
+test "Connection.buildPushPromise: respects peer max_field_section_size (#5)" {
+    var conn: DefaultConn = .{};
+    const p: PushPromise = .{ .method = "GET", .path = "/a", .headers = .{} };
+    // :method GET (7+3+32) + :path /a (5+2+32) = 81.
+    var buf: [256]u8 = undefined;
+    conn.peer_settings.max_field_section_size = 81;
+    _ = try conn.buildPushPromise(0, &p, &buf);
+    conn.peer_settings.max_field_section_size = 80;
+    try std.testing.expectError(error.PeerFieldSectionTooLarge, conn.buildPushPromise(0, &p, &buf));
 }

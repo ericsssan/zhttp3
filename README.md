@@ -70,6 +70,33 @@ exe.root_module.addImport("http3", b.dependency("zhttp3", .{}).module("http3"));
 # Link: -lzhttp3 -lzquic
 ```
 
+### Limits
+
+A peer cannot make zhttp3 buffer unbounded data. Limits on input are checked
+from a length prefix, before the bytes it announces are held. Two rows work
+differently. The decoded request field-section check runs after QPACK decoding,
+on a block whose size `Config.max_request_header_block` has already capped.
+The peer field-section check applies to what we send, not to what we receive.
+
+| Limit | Default | Over the limit |
+|-------|---------|----------------|
+| Control-stream SETTINGS payload (`max_settings_payload_len`) | 16 KiB | `SettingsTooLarge` → H3_EXCESSIVE_LOAD |
+| GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
+| Unknown control-stream frames | skipped as they arrive | never buffered |
+| Request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` |
+| Request body (`Config.max_request_body_size`) | 64 KiB | `BodyTooLarge` |
+| Unknown frames + trailers per request (`Config.max_request_skipped_size`) | 16 KiB | `SkippedFramesTooLarge` |
+| Decoded request field section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge`; the caller chooses the response, e.g. 431 or a stream reset |
+| Response / PUSH_PROMISE field section vs the peer's `max_field_section_size` | peer's setting | `PeerFieldSectionTooLarge`, nothing is sent; the caller chooses, e.g. reset the stream with H3_MESSAGE_ERROR |
+| QPACK encoder-stream name/value string vs table capacity (RFC 9204 §4.3) | table capacity | `StringTooLarge`; the library does not map it, so the caller closes the connection with QPACK_ENCODER_STREAM_ERROR (0x0201) |
+
+Notes:
+
+- zhttp3 has no client request encoder, so outgoing requests are not checked
+  against a field-section limit.
+- `qpack_blocked_streams` is 0, so the decoder never holds blocked header
+  blocks while it waits for encoder-stream inserts.
+
 ---
 
 ## Roadmap
