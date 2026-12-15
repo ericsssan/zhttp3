@@ -38,6 +38,9 @@ pub const Error = error{
     /// The request's stream ID is at or above the GOAWAY ID; reject it with
     /// H3_REQUEST_REJECTED.
     RequestRejected,
+    /// requestStarted was given a stream ID that is not client-initiated
+    /// bidirectional (not a multiple of 4).
+    InvalidStreamId,
     /// Operation not valid in the current shutdown state.
     InvalidState,
 };
@@ -79,14 +82,17 @@ pub const Shutdown = struct {
         self.maybeClose();
     }
 
-    /// Record that a request on `stream_id` has started.
-    /// Returns error.RequestRejected if a GOAWAY with an ID at or below
-    /// `stream_id` has been sent.
+    /// Record that a request on `stream_id` has started. Valid while
+    /// draining for streams below the GOAWAY ID.
+    /// Returns error.InvalidStreamId if `stream_id` is not a client-initiated
+    /// bidirectional stream, and error.RequestRejected if a GOAWAY with an ID
+    /// at or below `stream_id` has been sent (also after close).
     pub fn requestStarted(self: *Shutdown, stream_id: u64) Error!void {
-        if (self.state == .closed) return error.InvalidState;
+        if (stream_id % 4 != 0) return error.InvalidStreamId;
         if (self.goaway_id) |id| {
             if (stream_id >= id) return error.RequestRejected;
         }
+        if (self.state == .closed) return error.InvalidState;
         self.in_flight += 1;
     }
 
@@ -227,5 +233,14 @@ test "Shutdown: no GOAWAY after finishShutdown or close" {
     _ = try s.initiateShutdown(0, &buf);
     try s.finishShutdown();
     try testing.expectError(error.InvalidState, s.initiateShutdown(0, &buf));
-    try testing.expectError(error.InvalidState, s.requestStarted(0));
+    // A late stream at or above the GOAWAY ID is rejected, not InvalidState.
+    try testing.expectError(error.RequestRejected, s.requestStarted(0));
+}
+
+test "Shutdown.requestStarted: non client-bidi stream IDs are rejected" {
+    var s: Shutdown = .{};
+    for ([_]u64{ 1, 2, 3, 6 }) |id| {
+        try testing.expectError(error.InvalidStreamId, s.requestStarted(id));
+    }
+    try testing.expectEqual(@as(usize, 0), s.in_flight);
 }

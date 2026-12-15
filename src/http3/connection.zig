@@ -777,6 +777,9 @@ pub fn Connection(comptime cfg: Config) type {
         /// most `shutdown.max_goaway_id`, never larger than a previous one.
         /// Send `max_goaway_id` first, then the real ID, then call
         /// finishShutdown().
+        ///
+        /// An invalid ID (error.InvalidId) or an increasing one
+        /// (error.GoawayIdIncreased) is returned as error.ShutdownError.
         pub fn initiateShutdown(self: *Self, goaway_id: u64, buf: []u8) Error!usize {
             return self.shutdown.initiateShutdown(goaway_id, buf) catch |err| switch (err) {
                 error.BufferTooSmall => error.BufferTooSmall,
@@ -791,7 +794,9 @@ pub fn Connection(comptime cfg: Config) type {
 
         /// Record that a request on `stream_id` has started. Returns
         /// error.RequestRejected when the stream is at or above the GOAWAY
-        /// ID; the caller resets it with H3_REQUEST_REJECTED.
+        /// ID; the caller resets it with H3_REQUEST_REJECTED. Valid while
+        /// draining. A stream ID that is not client-initiated bidirectional
+        /// (not a multiple of 4) returns error.ShutdownError.
         pub fn requestStarted(self: *Self, stream_id: u64) Error!void {
             return self.shutdown.requestStarted(stream_id) catch |err| switch (err) {
                 error.RequestRejected => error.RequestRejected,
@@ -809,6 +814,8 @@ pub fn Connection(comptime cfg: Config) type {
             return self.shutdown.isDraining();
         }
 
+        /// True once finishShutdown() has been called and no requests are in
+        /// flight. Without finishShutdown() the connection never closes.
         pub fn isClosed(self: *const Self) bool {
             return self.shutdown.isClosed();
         }
@@ -1498,7 +1505,7 @@ test "Connection.processRequest: push promises emitted when max_push_id set" {
     try std_.testing.expectEqual(frame.FrameType.headers, second_hdr.frame_type);
 }
 
-test "Connection.initiateShutdown: writes GOAWAY, transitions to draining" {
+test "Connection.initiateShutdown: GOAWAY drains, rejects late streams, closes after finishShutdown" {
     const std_ = @import("std");
     var conn: DefaultConn = .{};
     try conn.requestStarted(0);
@@ -1509,6 +1516,7 @@ test "Connection.initiateShutdown: writes GOAWAY, transitions to draining" {
     try std_.testing.expectEqual(frame.FrameType.goaway, hdr.frame_type);
     try std_.testing.expect(conn.isDraining());
     try std_.testing.expectError(error.RequestRejected, conn.requestStarted(4));
+    try std_.testing.expectError(error.ShutdownError, conn.requestStarted(1));
     try std_.testing.expectError(error.ShutdownError, conn.initiateShutdown(6, &buf));
     try std_.testing.expectError(error.ShutdownError, conn.initiateShutdown(8, &buf));
 
