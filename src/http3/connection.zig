@@ -147,6 +147,8 @@ pub const Error = error{
     PushNotAllowed,
     /// Shutdown state machine rejected the operation.
     ShutdownError,
+    /// The request stream is at or above the GOAWAY ID (H3_REQUEST_REJECTED).
+    RequestRejected,
 };
 
 /// Size of a field section as RFC 9114 §4.2.2 defines it: the length of each
@@ -422,7 +424,7 @@ pub fn Connection(comptime cfg: Config) type {
                         if (id > prev) return error.InvalidId;
                     }
                     self.peer_goaway_id = id;
-                    // Peer is shutting down. Future work: stop pushing above `id`.
+                    // allocatePushId refuses push IDs at or above `id`.
                 },
                 frame.FrameType.max_push_id => {
                     const push_id = frame.parseMaxPushId(payload) catch return error.InvalidFrame;
@@ -714,6 +716,10 @@ pub fn Connection(comptime cfg: Config) type {
         pub fn allocatePushId(self: *Self) Error!u64 {
             const max = self.max_push_id orelse return error.PushNotAllowed;
             if (self.next_push_id > max) return error.PushNotAllowed;
+            // No pushes at or above the client's GOAWAY push ID — §5.2.
+            if (self.peer_goaway_id) |g| {
+                if (self.next_push_id >= g) return error.PushNotAllowed;
+            }
             const id = self.next_push_id;
             self.next_push_id += 1;
             return id;
@@ -763,20 +769,39 @@ pub fn Connection(comptime cfg: Config) type {
 
         // ---- Shutdown -------------------------------------------------------
 
-        /// Begin graceful shutdown. Writes a GOAWAY frame into buf.
+        /// Begin or refine graceful shutdown. Writes a GOAWAY frame into buf
+        /// (the caller sends it on the control stream) and enters draining.
         ///
-        /// Transitions state to draining; no new requestStarted() calls allowed.
-        /// Returns bytes written (the caller sends them on the control stream).
+        /// `goaway_id` is the first client-initiated bidirectional stream ID
+        /// that will not be processed (RFC 9114 §5.2): a multiple of 4, at
+        /// most `shutdown.max_goaway_id`, never larger than a previous one.
+        /// Send `max_goaway_id` first, then the real ID, then call
+        /// finishShutdown().
         ///
-        /// May be called twice with a decreasing last_stream_id per RFC 9114 §5.2.
-        pub fn initiateShutdown(self: *Self, last_stream_id: u64, buf: []u8) Error!usize {
-            return self.shutdown.initiateShutdown(last_stream_id, buf) catch
-                return error.ShutdownError;
+        /// An invalid ID (error.InvalidId) or an increasing one
+        /// (error.GoawayIdIncreased) is returned as error.ShutdownError.
+        pub fn initiateShutdown(self: *Self, goaway_id: u64, buf: []u8) Error!usize {
+            return self.shutdown.initiateShutdown(goaway_id, buf) catch |err| switch (err) {
+                error.BufferTooSmall => error.BufferTooSmall,
+                else => error.ShutdownError,
+            };
         }
 
-        /// Record that a request has started. Only valid while running.
-        pub fn requestStarted(self: *Self) Error!void {
-            return self.shutdown.requestStarted() catch return error.ShutdownError;
+        /// No further GOAWAY will be sent; close once no requests remain.
+        pub fn finishShutdown(self: *Self) Error!void {
+            return self.shutdown.finishShutdown() catch return error.ShutdownError;
+        }
+
+        /// Record that a request on `stream_id` has started. Returns
+        /// error.RequestRejected when the stream is at or above the GOAWAY
+        /// ID; the caller resets it with H3_REQUEST_REJECTED. Valid while
+        /// draining. A stream ID that is not client-initiated bidirectional
+        /// (not a multiple of 4) returns error.ShutdownError.
+        pub fn requestStarted(self: *Self, stream_id: u64) Error!void {
+            return self.shutdown.requestStarted(stream_id) catch |err| switch (err) {
+                error.RequestRejected => error.RequestRejected,
+                else => error.ShutdownError,
+            };
         }
 
         /// Record that a request has finished.
@@ -789,6 +814,8 @@ pub fn Connection(comptime cfg: Config) type {
             return self.shutdown.isDraining();
         }
 
+        /// True once finishShutdown() has been called and no requests are in
+        /// flight. Without finishShutdown() the connection never closes.
         pub fn isClosed(self: *const Self) bool {
             return self.shutdown.isClosed();
         }
@@ -1478,20 +1505,37 @@ test "Connection.processRequest: push promises emitted when max_push_id set" {
     try std_.testing.expectEqual(frame.FrameType.headers, second_hdr.frame_type);
 }
 
-test "Connection.initiateShutdown: writes GOAWAY, transitions to draining" {
+test "Connection.initiateShutdown: GOAWAY drains, rejects late streams, closes after finishShutdown" {
     const std_ = @import("std");
     var conn: DefaultConn = .{};
-    try conn.requestStarted();
+    try conn.requestStarted(0);
     var buf: [16]u8 = undefined;
-    const n = try conn.initiateShutdown(42, &buf);
+    const n = try conn.initiateShutdown(4, &buf);
 
     const hdr = try frame.parseHeader(buf[0..n]);
     try std_.testing.expectEqual(frame.FrameType.goaway, hdr.frame_type);
     try std_.testing.expect(conn.isDraining());
-    try std_.testing.expect(!conn.isClosed());
+    try std_.testing.expectError(error.RequestRejected, conn.requestStarted(4));
+    try std_.testing.expectError(error.ShutdownError, conn.requestStarted(1));
+    try std_.testing.expectError(error.ShutdownError, conn.initiateShutdown(6, &buf));
+    try std_.testing.expectError(error.ShutdownError, conn.initiateShutdown(8, &buf));
 
+    try conn.finishShutdown();
+    try std_.testing.expect(!conn.isClosed());
     conn.requestFinished();
     try std_.testing.expect(conn.isClosed());
+}
+
+test "Connection.allocatePushId: no push IDs at or above the client's GOAWAY (§5.2)" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.max_push_id, &.{10});
+    try w.raw(frame.FrameType.goaway, &.{2});
+    _ = try conn.processControlBytes(w.bytes());
+    try std.testing.expectEqual(@as(u64, 0), try conn.allocatePushId());
+    try std.testing.expectEqual(@as(u64, 1), try conn.allocatePushId());
+    try std.testing.expectError(error.PushNotAllowed, conn.allocatePushId());
 }
 
 // ---- Regression tests: request header overflow (#4) -----------------------

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Changed (breaking)
+
+- GOAWAY follows RFC 9114 §5.2. (#8)
+  - `Connection.requestStarted` and `Shutdown.requestStarted` now take the
+    request's `stream_id`. They are valid while draining and return
+    `error.RequestRejected` for a stream at or above the sent GOAWAY ID; the
+    caller resets that stream with H3_REQUEST_REJECTED. A stream ID that is
+    not client-initiated bidirectional is rejected.
+  - `initiateShutdown` now takes a GOAWAY ID: the first request stream that
+    will not be processed. It must be a multiple of 4, at most
+    `max_goaway_id`, and never larger than a previous one. It no longer
+    closes the connection by itself.
+  - New `finishShutdown()` is required. Send GOAWAY with `max_goaway_id`,
+    then with the real ID, then call `finishShutdown()`; the connection
+    closes once nothing is in flight. Without it the connection never
+    closes.
+
 ### Security
 
 - Enforce `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2): a decoded
