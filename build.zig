@@ -133,6 +133,8 @@ pub fn build(b: *std.Build) void {
 
     const router_tests = b.addTest(.{ .root_module = router_mod });
     test_step.dependOn(&b.addRunArtifact(router_tests).step);
+    const router_check = b.step("check-router", "Compile router tests without running them");
+    router_check.dependOn(&router_tests.step);
 
     const middleware_tests = b.addTest(.{ .root_module = middleware_mod });
     test_step.dependOn(&b.addRunArtifact(middleware_tests).step);
