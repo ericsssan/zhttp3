@@ -69,6 +69,20 @@ read the client's [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218) Priority
 header as a `server.Priority`. Urgency ranges from 0 (highest) to 7 (lowest).
 The defaults are urgency 3 and incremental false.
 
+After feeding the client control stream to `processControlBytes`, use
+`conn.requestPriorityUpdate(stream_id)` to look up the last valid request-stream
+`PRIORITY_UPDATE` hint. This optional hint is separate from the Priority header
+that `Request.priority()` reads. The embedder decides how to use these values
+when scheduling responses.
+
+A hint can arrive before the request stream opens. It remains available after
+the stream closes until a later valid update replaces it, the connection evicts
+it, or the connection is torn down. The connection keeps hints for the 16 most
+recently updated request streams. Embedders that know the QUIC stream limit can
+set and update `conn.max_client_request_streams` to the cumulative number of
+client-initiated bidirectional streams permitted. Push priority updates are
+currently ignored.
+
 ### Limits
 
 A peer cannot make zhttp3 buffer unbounded data. Limits on input are checked
@@ -79,6 +93,7 @@ The peer field-section check applies to what we send, not to what we receive.
 
 | Limit | Default | Over the limit |
 |-------|---------|----------------|
+| Request PRIORITY_UPDATE payload (`max_priority_update_payload_len`) | 16 KiB | `PriorityUpdateTooLarge` → H3_EXCESSIVE_LOAD |
 | Control-stream SETTINGS payload (`max_settings_payload_len`) | 16 KiB | `SettingsTooLarge` → H3_EXCESSIVE_LOAD |
 | GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
 | Unknown control-stream frames | skipped as they arrive | never buffered |
