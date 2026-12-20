@@ -11,7 +11,7 @@
 // Runtime dispatch is a single hash + table lookup — no string comparison, no
 // heap allocation, no linked list traversal.
 
-const types = @import("types.zig");
+const types = @import("server_types");
 const Request = types.Request;
 const Response = types.Response;
 const Handler = types.Handler;

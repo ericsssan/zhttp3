@@ -6,5 +6,12 @@
     .dependencies = .{
         // .zquic = .{ .url = "...", .hash = "..." },
     },
-    .paths = .{""},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "LICENSE",
+        "README.md",
+    },
 }

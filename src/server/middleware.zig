@@ -15,7 +15,7 @@
 // The chain is resolved entirely at compile time — no vtable, no heap
 // allocation, no runtime linked list.  The result is a single Handler pointer.
 
-const types = @import("types.zig");
+const types = @import("server_types");
 const Request = types.Request;
 const Response = types.Response;
 const Handler = types.Handler;
