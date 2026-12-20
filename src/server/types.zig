@@ -37,12 +37,31 @@ pub const Headers = struct {
     }
 };
 
+const priority_field = @import("priority.zig");
+pub const Priority = priority_field.Priority;
+
 pub const Request = struct {
     method: []const u8,
     path: []const u8,
     query: []const u8,
     headers: Headers,
     body: []const u8,
+
+    /// The response priority requested by the client (RFC 9218).
+    /// A malformed dictionary uses both defaults. Missing or unsupported
+    /// members use the default for that member.
+    pub fn priority(self: *const Request) Priority {
+        var result: Priority = .{};
+        var first_line = true;
+        for (self.headers.items()) |field| {
+            if (!std.ascii.eqlIgnoreCase(field.name, "priority")) continue;
+            // Field lines can be parsed in order at dictionary member boundaries.
+            const line = if (first_line) field.value else std.mem.trimStart(u8, field.value, " \t");
+            priority_field.parseLine(line, &result) catch return .{};
+            first_line = false;
+        }
+        return result;
+    }
 };
 
 /// A server push promise: a resource the server will proactively push.
@@ -187,4 +206,34 @@ test "Response.addPush: push beyond MAX_PUSH_PROMISES returns TooManyPushes (#4)
     for (0..MAX_PUSH_PROMISES) |_| _ = try res.addPush("GET", "/x");
     try std_.testing.expectError(error.TooManyPushes, res.addPush("GET", "/one-too-many"));
     try std_.testing.expectEqual(@as(usize, MAX_PUSH_PROMISES), res.pushes().len);
+}
+
+test "Request.priority: structured dictionary members" {
+    const Case = struct { value: []const u8, expected: Priority = .{} };
+    const cases = [_]Case{
+        .{ .value = "u=0, i", .expected = .{ .urgency = 0, .incremental = true } },
+        .{ .value = " u=7; x=token,\ti=?1 ", .expected = .{ .urgency = 7, .incremental = true } },
+        .{ .value = "i=?0, u=-0", .expected = .{ .urgency = 0 } },
+        .{ .value = "u=8, i", .expected = .{ .incremental = true } },
+        .{ .value = "u=2, i=1", .expected = .{ .urgency = 2 } },
+        .{ .value = "u=2, i, u=1.0, i=(?1)" },
+        .{ .value = "u=5, u=1, i=?0, i", .expected = .{ .urgency = 1, .incremental = true } },
+        .{ .value = "x=(\"a,b\";p :YQ: ?0 -1.25 Te/st:foo);flag, u=4", .expected = .{ .urgency = 4 } },
+        .{ .value = "x, u=?1, i=maybe" },
+        .{ .value = "" },
+        .{ .value = "u=1, i=?2" },
+        .{ .value = "u=1," },
+        .{ .value = "u=1, x=\"bad\\escape\"" },
+        .{ .value = "u=1, x=:a===:" },
+        .{ .value = "u=1, x=(a,b)" },
+        .{ .value = "u=1, x=1234567890123456" },
+    };
+    // The accessor works on the same Request literals as before.
+    var req: Request = .{ .method = "GET", .path = "/", .query = "", .headers = .{}, .body = "" };
+    try std.testing.expectEqual(Priority{}, req.priority());
+    for (cases) |case| {
+        req.headers = .{};
+        try req.headers.add("Priority", case.value);
+        try std.testing.expectEqual(case.expected, req.priority());
+    }
 }

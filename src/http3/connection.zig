@@ -1333,6 +1333,48 @@ test "Connection.processRequest: GET → 200 + body" {
     try std_.testing.expectEqualStrings("OK", out_buf[data_start..data_end]);
 }
 
+test "Connection.processRequest: handler sees request priority" {
+    const Capture = struct {
+        var seen: ?server_types.Priority = null;
+
+        fn handle(req: *const Request, _: *Response) void {
+            seen = req.priority();
+        }
+    };
+    const Case = struct {
+        values: []const []const u8,
+        expected: server_types.Priority = .{},
+    };
+    const cases = [_]Case{
+        .{ .values = &.{} },
+        .{ .values = &.{ "u=6", "i, u=2" }, .expected = .{ .urgency = 2, .incremental = true } },
+        .{ .values = &.{ "u=2, i", "u=9, i=?0" } },
+        .{ .values = &.{ "u=2", "x=(?" } },
+    };
+    var conn: DefaultConn = .{};
+    for (cases) |case| {
+        var fields: [6]QpackField = undefined;
+        fields[0..4].* = .{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = "host" },
+        };
+        for (case.values, fields[4 .. 4 + case.values.len]) |value, *field| {
+            field.* = .{ .name = "priority", .value = value };
+        }
+        var block: [256]u8 = undefined;
+        const n = try qpack_enc.encode(fields[0 .. 4 + case.values.len], &block, null);
+        var in_buf: [512]u8 = undefined;
+        var writer: FrameWriter = .{ .buf = &in_buf };
+        try writer.add(frame.FrameType.headers, block[0..n]);
+        var out_buf: [256]u8 = undefined;
+        Capture.seen = null;
+        _ = try conn.processRequest(writer.bytes(), &out_buf, Capture.handle);
+        try std.testing.expectEqual(@as(?server_types.Priority, case.expected), Capture.seen);
+    }
+}
+
 test "Connection.processRequest: path with query string" {
     const std_ = @import("std");
     var conn: DefaultConn = .{};
