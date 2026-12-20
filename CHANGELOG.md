@@ -4,6 +4,27 @@
 
 ### Changed (breaking)
 
+- Control-stream parsing uses explicit error sets. (#33, #37)
+  - `frame.parseGoaway`, `frame.parseCancelPush`, and
+    `frame.parseMaxPushId` return `PayloadError!u64`. Each takes a complete
+    payload containing exactly one QUIC variable-length integer and returns
+    `error.Malformed` if the integer is missing or truncated, or if bytes
+    follow it.
+  - `settings.decodePayload` returns `DecodeError!Settings`.
+    `error.Incomplete` means an identifier/value pair is truncated.
+    `error.DuplicateSetting` means a recognized identifier was repeated,
+    and `error.ReservedSetting` means a complete pair used an
+    HTTP/2-reserved identifier. Unknown identifiers are ignored.
+  - `Connection.processControlBytes` returns `ControlError!usize`, with the
+    number of bytes consumed on success. On error, the caller closes the
+    connection using `controlErrorCode(err)`. Malformed single-integer
+    payloads and incomplete SETTINGS pairs map to H3_FRAME_ERROR. Duplicate
+    recognized settings and HTTP/2-reserved settings map to H3_SETTINGS_ERROR.
+  - DATA, HEADERS, PUSH_PROMISE, and the HTTP/2-reserved frame types
+    `0x02`, `0x06`, `0x08`, and `0x09` are fatal on the control stream.
+    After the initial SETTINGS frame they map to H3_FRAME_UNEXPECTED.
+    If any appears as the first frame, it maps to H3_MISSING_SETTINGS.
+
 - GOAWAY follows RFC 9114 §5.2. (#8)
   - `Connection.requestStarted` and `Shutdown.requestStarted` now take the
     request's `stream_id`. They are valid while draining and return
