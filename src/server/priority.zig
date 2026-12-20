@@ -4,6 +4,13 @@ const std = @import("std");
 pub const Priority = struct {
     urgency: u3 = 3,
     incremental: bool = false,
+
+    /// Parse one complete Priority dictionary. An empty dictionary uses defaults.
+    pub fn parse(value: []const u8) Invalid!Priority {
+        var result: Priority = .{};
+        if (std.mem.trimStart(u8, value, " ").len != 0) try parseLine(value, &result);
+        return result;
+    }
 };
 
 const BareItem = union(enum) {

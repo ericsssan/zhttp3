@@ -31,6 +31,7 @@ const QpackField = qpack.Field;
 
 const server_types = @import("server_types");
 const Request = server_types.Request;
+const Priority = server_types.Priority;
 const Response = server_types.Response;
 const Handler = server_types.Handler;
 const PushPromise = server_types.PushPromise;
@@ -172,6 +173,18 @@ pub const ControlError = error{
     InvalidSettings,
     InvalidId,
     SettingsTooLarge,
+    PriorityUpdateTooLarge,
+};
+
+/// Largest request PRIORITY_UPDATE payload buffered by the control parser.
+pub const max_priority_update_payload_len: u64 = 16 * 1024;
+
+/// Number of distinct request streams whose last update can be retained.
+pub const max_request_priority_updates = 16;
+
+const RequestPriorityUpdate = struct {
+    stream_id: u64,
+    priority: Priority,
 };
 
 /// Largest SETTINGS payload accepted from the peer. A SETTINGS frame must be
@@ -193,7 +206,7 @@ pub fn controlErrorCode(err: ControlError) H3Error {
         error.InvalidFrame => .frame_error,
         error.InvalidSettings => .settings_error,
         error.InvalidId => .id_error,
-        error.SettingsTooLarge => .excessive_load,
+        error.SettingsTooLarge, error.PriorityUpdateTooLarge => .excessive_load,
     };
 }
 
@@ -218,6 +231,9 @@ fn isForbiddenOnRequestStream(frame_type: u64) bool {
         frame.FrameType.settings,
         frame.FrameType.goaway,
         frame.FrameType.max_push_id,
+        // RFC 9218 §7.2 restricts both variants to the client control stream.
+        frame.FrameType.priority_update_request,
+        frame.FrameType.priority_update_push,
         // Only a server sends PUSH_PROMISE — §7.2.5.
         frame.FrameType.push_promise,
         // Reserved from HTTP/2 — §7.2.8.
@@ -275,6 +291,15 @@ pub fn Connection(comptime cfg: Config) type {
         /// has to buffer one whole.
         control_skip_remaining: u64 = 0,
 
+        /// Optional cumulative client-initiated bidirectional stream limit
+        /// advertised by the transport. Update this when that limit increases.
+        max_client_request_streams: ?u64 = null,
+
+        /// Most recently updated entries are last, including for streams that
+        /// have yet to open. The oldest entry is evicted when space runs out.
+        request_priority_updates: [max_request_priority_updates]RequestPriorityUpdate = undefined,
+        request_priority_update_count: usize = 0,
+
         // ---- Per-request decode scratch -------------------------------------
         // Reused across requests (single-threaded model).
 
@@ -312,15 +337,16 @@ pub fn Connection(comptime cfg: Config) type {
 
         /// Process bytes received on the peer's control stream.
         ///
-        /// Handles: SETTINGS, GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, unknown frames.
+        /// Handles SETTINGS, GOAWAY, MAX_PUSH_ID, CANCEL_PUSH and request
+        /// PRIORITY_UPDATE on the client control stream. Ignores unknown frames.
         /// Processes as many complete frames as possible; stops silently at an
         /// incomplete frame (streaming: caller retains unconsumed bytes).
         ///
         /// Every frame header is checked before its payload is awaited: frame
         /// types never allowed here, and known frames with an impossible
         /// length, are rejected from the header alone. Known frames therefore
-        /// need at most `max_settings_payload_len` bytes buffered. Unknown
-        /// frames are skipped as their bytes arrive and count as consumed.
+        /// fit within their respective payload caps. Unknown frames are skipped
+        /// as their bytes arrive and count as consumed.
         ///
         /// Returns the number of bytes consumed. Any error is a connection
         /// error; close with `controlErrorCode(err)`.
@@ -365,6 +391,7 @@ pub fn Connection(comptime cfg: Config) type {
                 frame.FrameType.goaway,
                 frame.FrameType.max_push_id,
                 frame.FrameType.cancel_push,
+                frame.FrameType.priority_update_request,
                 => true,
                 else => false,
             };
@@ -390,6 +417,10 @@ pub fn Connection(comptime cfg: Config) type {
                 => {
                     if (hdr.payload_len == 0 or hdr.payload_len > max_single_varint_payload_len)
                         return error.InvalidFrame;
+                },
+                frame.FrameType.priority_update_request => {
+                    if (hdr.payload_len == 0) return error.InvalidFrame;
+                    if (hdr.payload_len > max_priority_update_payload_len) return error.PriorityUpdateTooLarge;
                 },
                 // DATA, HEADERS and PUSH_PROMISE belong on request and push
                 // streams — §7.2.1, §7.2.2, §7.2.5.
@@ -442,9 +473,47 @@ pub fn Connection(comptime cfg: Config) type {
                     if (push_id >= self.next_push_id) return error.InvalidId;
                     // Future work: cancel the identified push stream.
                 },
-                // processControlBytes skips unknown frames (isKnownControlFrame).
+                frame.FrameType.priority_update_request => try self.handleRequestPriorityUpdate(payload),
+                // Push updates need tracking of which IDs were actually promised.
+                // Other unhandled frames are skipped by processControlBytes.
                 else => unreachable,
             }
+        }
+
+        /// Look up the latest retained control-stream hint for a request ID.
+        /// Null means no hint is retained. This value is independent of the
+        /// Priority header returned by Request.priority().
+        pub fn requestPriorityUpdate(self: *const Self, stream_id: u64) ?Priority {
+            for (self.request_priority_updates[0..self.request_priority_update_count]) |entry| {
+                if (entry.stream_id == stream_id) return entry.priority;
+            }
+            return null;
+        }
+
+        fn handleRequestPriorityUpdate(self: *Self, payload: []const u8) ControlError!void {
+            const id = varint.decode(payload) catch return error.InvalidFrame;
+            // Client-initiated bidirectional stream IDs have both low bits clear.
+            if (id.value % 4 != 0) return error.InvalidId;
+            if (self.max_client_request_streams) |limit| {
+                if (id.value / 4 >= limit) return error.InvalidId;
+            }
+
+            // An invalid Structured Field is ignored as a whole. Keep any
+            // earlier valid update for the same stream.
+            const priority = Priority.parse(payload[id.consumed..]) catch return;
+            const entries = &self.request_priority_updates;
+            const count = self.request_priority_update_count;
+            var index: usize = 0;
+            while (index < count and entries[index].stream_id != id.value) : (index += 1) {}
+
+            if (index < count) {
+                std.mem.copyForwards(RequestPriorityUpdate, entries[index .. count - 1], entries[index + 1 .. count]);
+            } else if (count == entries.len) {
+                std.mem.copyForwards(RequestPriorityUpdate, entries[0 .. count - 1], entries[1..count]);
+            } else {
+                self.request_priority_update_count += 1;
+            }
+            entries[self.request_priority_update_count - 1] = .{ .stream_id = id.value, .priority = priority };
         }
 
         // ---- Request stream processing --------------------------------------
@@ -949,6 +1018,75 @@ fn expectControlError(wire: *const ControlWire, expected: ControlError, code: H3
     try std.testing.expectEqual(code, controlErrorCode(expected));
 }
 
+test "PRIORITY_UPDATE: buffers a request hint received before the request stream" {
+    var conn: DefaultConn = .{ .max_client_request_streams = 17 };
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    const settings_len = w.len;
+    try w.raw(frame.FrameType.priority_update_request, "\x40\x40u=1, i");
+    try std.testing.expectEqual(settings_len, try conn.processControlBytes(w.bytes()[0 .. w.len - 1]));
+    try std.testing.expectEqual(null, conn.requestPriorityUpdate(64));
+
+    const update = w.bytes()[settings_len..];
+    try std.testing.expectEqual(update.len, try conn.processControlBytes(update));
+    try std.testing.expectEqual(@as(?Priority, .{ .urgency = 1, .incremental = true }), conn.requestPriorityUpdate(64));
+
+    w = .{};
+    try w.raw(frame.FrameType.priority_update_request, "\x40\x40u=2, i=?");
+    try w.raw(frame.FrameType.priority_update_request, "\x00i");
+    try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    try std.testing.expectEqual(@as(?Priority, .{ .urgency = 1, .incremental = true }), conn.requestPriorityUpdate(64));
+    try std.testing.expectEqual(@as(?Priority, .{ .incremental = true }), conn.requestPriorityUpdate(0));
+
+    w = .{};
+    try w.raw(frame.FrameType.priority_update_request, "\x40\x40");
+    try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    try std.testing.expectEqual(@as(?Priority, .{}), conn.requestPriorityUpdate(64));
+}
+
+test "PRIORITY_UPDATE: replacing a hint refreshes its place in the bounded cache" {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    for (0..max_request_priority_updates) |i| {
+        var payload: [1]u8 = undefined;
+        _ = try varint.encode(&payload, i * 4);
+        try w.raw(frame.FrameType.priority_update_request, &payload);
+    }
+    try w.raw(frame.FrameType.priority_update_request, "\x00u=2");
+    try w.raw(frame.FrameType.priority_update_request, "\x40\x40u=5");
+    try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    try std.testing.expectEqual(@as(?Priority, .{ .urgency = 2 }), conn.requestPriorityUpdate(0));
+    try std.testing.expectEqual(null, conn.requestPriorityUpdate(4));
+    try std.testing.expectEqual(@as(?Priority, .{ .urgency = 5 }), conn.requestPriorityUpdate(64));
+}
+
+test "PRIORITY_UPDATE: validates SETTINGS order, payload framing and request IDs" {
+    var w: ControlWire = .{};
+    try w.raw(frame.FrameType.priority_update_request, "\x00u=1");
+    try expectControlError(&w, error.MissingSettings, .missing_settings);
+
+    for ([_][]const u8{ "", "\x40" }) |payload| {
+        w = .{};
+        try w.settings(.{});
+        try w.raw(frame.FrameType.priority_update_request, payload);
+        try expectControlError(&w, error.InvalidFrame, .frame_error);
+    }
+
+    for ([_][]const u8{ "\x01u=1", "\x02u=1", "\x03u=1" }) |payload| {
+        w = .{};
+        try w.settings(.{});
+        try w.raw(frame.FrameType.priority_update_request, payload);
+        try expectControlError(&w, error.InvalidId, .id_error);
+    }
+
+    var conn: DefaultConn = .{ .max_client_request_streams = 1 };
+    w = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.priority_update_request, "\x04u=1");
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(w.bytes()));
+}
+
 test "control stream: first frame not SETTINGS is H3_MISSING_SETTINGS" {
     // A frame type that is forbidden anyway still reports the missing SETTINGS.
     for ([_]u64{ frame.FrameType.goaway, frame.FrameType.data, 0x21 }) |t| {
@@ -1205,6 +1343,7 @@ test "controlErrorCode: every control error maps to its RFC 9114 code" {
         .{ .err = error.InvalidSettings, .code = .settings_error },
         .{ .err = error.InvalidId, .code = .id_error },
         .{ .err = error.SettingsTooLarge, .code = .excessive_load },
+        .{ .err = error.PriorityUpdateTooLarge, .code = .excessive_load },
     };
     for (cases) |c| try std.testing.expectEqual(c.code, controlErrorCode(c.err));
 }
@@ -1994,11 +2133,14 @@ test "Connection.processRequest: DATA before HEADERS is FRAME_UNEXPECTED (#6)" {
     try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
 }
 
-test "Connection.processRequest: frames not allowed on a request stream are FRAME_UNEXPECTED (#6)" {
+test "Connection.processRequest: forbidden frames including PRIORITY_UPDATE are FRAME_UNEXPECTED" {
     // CANCEL_PUSH, SETTINGS, PUSH_PROMISE (client-sent), GOAWAY, MAX_PUSH_ID,
     // and the HTTP/2 types PRIORITY, PING, WINDOW_UPDATE, CONTINUATION —
     // RFC 9114 §7.2.3–§7.2.8.
-    const forbidden = [_]u64{ 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d };
+    const forbidden = [_]u64{
+        0x02,                                    0x03,                                 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d,
+        frame.FrameType.priority_update_request, frame.FrameType.priority_update_push,
+    };
     var conn: DefaultConn = .{};
     var out_buf: [512]u8 = undefined;
     for (forbidden) |t| {

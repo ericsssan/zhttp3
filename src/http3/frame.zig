@@ -37,6 +37,8 @@ pub const FrameType = struct {
     pub const push_promise: u64 = 0x05;
     pub const goaway: u64 = 0x07;
     pub const max_push_id: u64 = 0x0d;
+    pub const priority_update_request: u64 = 0xf0700;
+    pub const priority_update_push: u64 = 0xf0701;
 
     /// True for the HTTP/2 frame types reserved in HTTP/3 (PRIORITY 0x02,
     /// PING 0x06, WINDOW_UPDATE 0x08, CONTINUATION 0x09). Receiving one is a
