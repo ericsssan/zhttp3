@@ -64,7 +64,10 @@ exe.root_module.addImport("server", zhttp3.module("server"));
 
 Import them in Zig with `@import("qpack")`, `@import("http3")`, and
 `@import("server")`. The `http3` connection accepts handlers defined with
-`server.Request` and `server.Response`.
+`server.Request` and `server.Response`. Call `req.priority()` in a handler to
+read the client's [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218) Priority
+header as a `server.Priority`. Urgency ranges from 0 (highest) to 7 (lowest).
+The defaults are urgency 3 and incremental false.
 
 ### Limits
 

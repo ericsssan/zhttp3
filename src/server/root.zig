@@ -9,6 +9,7 @@ pub const handlers = struct {
 };
 
 pub const Request = types.Request;
+pub const Priority = types.Priority;
 pub const Response = types.Response;
 pub const Headers = types.Headers;
 pub const HeaderField = types.HeaderField;
