@@ -398,10 +398,10 @@ test "encode/decode round-trip: dynamic table entries" {
     try dyn.insert("x-trace-id", "xyz-789");
 
     const in_fields = [_]Field{
-        .{ .name = ":method", .value = "GET" },         // static indexed
+        .{ .name = ":method", .value = "GET" }, // static indexed
         .{ .name = "x-request-id", .value = "abc-123" }, // dynamic indexed (exact)
-        .{ .name = "x-trace-id", .value = "new-val" },   // dynamic name-ref
-        .{ .name = "x-new", .value = "hello" },          // literal name
+        .{ .name = "x-trace-id", .value = "new-val" }, // dynamic name-ref
+        .{ .name = "x-new", .value = "hello" }, // literal name
     };
 
     var enc_buf: [512]u8 = undefined;

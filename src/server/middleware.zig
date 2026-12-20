@@ -90,7 +90,11 @@ fn shortCircuit(req: *const Request, res: *Response, next: Handler) void {
 
 test "Middleware.chain: single terminal handler" {
     var req: Request = .{
-        .method = "GET", .path = "/", .query = "", .headers = .{}, .body = "",
+        .method = "GET",
+        .path = "/",
+        .query = "",
+        .headers = .{},
+        .body = "",
     };
     var res: Response = .{};
     const h = comptime Middleware.chain(.{terminalHandler});
@@ -101,7 +105,11 @@ test "Middleware.chain: single terminal handler" {
 
 test "Middleware.chain: two middleware + terminal" {
     var req: Request = .{
-        .method = "GET", .path = "/", .query = "", .headers = .{}, .body = "",
+        .method = "GET",
+        .path = "/",
+        .query = "",
+        .headers = .{},
+        .body = "",
     };
     var res: Response = .{};
     const h = comptime Middleware.chain(.{ logMiddleware, authMiddleware, terminalHandler });
@@ -114,7 +122,11 @@ test "Middleware.chain: two middleware + terminal" {
 
 test "Middleware.chain: short-circuit stops chain" {
     var req: Request = .{
-        .method = "GET", .path = "/", .query = "", .headers = .{}, .body = "",
+        .method = "GET",
+        .path = "/",
+        .query = "",
+        .headers = .{},
+        .body = "",
     };
     var res: Response = .{};
     const h = comptime Middleware.chain(.{ shortCircuit, terminalHandler });
@@ -133,22 +145,30 @@ test "Middleware.chain: order is preserved" {
         var pos: usize = 0;
 
         fn m1(req: *const Request, res: *Response, next: Handler) void {
-            order[pos] = '1'; pos += 1;
+            order[pos] = '1';
+            pos += 1;
             next(req, res);
         }
         fn m2(req: *const Request, res: *Response, next: Handler) void {
-            order[pos] = '2'; pos += 1;
+            order[pos] = '2';
+            pos += 1;
             next(req, res);
         }
         fn term(req: *const Request, res: *Response) void {
-            _ = req; _ = res;
-            order[pos] = '3'; pos += 1;
+            _ = req;
+            _ = res;
+            order[pos] = '3';
+            pos += 1;
         }
     };
     S.pos = 0;
 
     var req: Request = .{
-        .method = "GET", .path = "/", .query = "", .headers = .{}, .body = "",
+        .method = "GET",
+        .path = "/",
+        .query = "",
+        .headers = .{},
+        .body = "",
     };
     var res: Response = .{};
     const h = comptime Middleware.chain(.{ S.m1, S.m2, S.term });

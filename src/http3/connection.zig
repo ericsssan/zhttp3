@@ -1261,10 +1261,14 @@ fn buildRequestStream(
     var qpack_buf: [512]u8 = undefined;
     var fields_buf: [8]QpackField = undefined;
     var fc: usize = 0;
-    fields_buf[fc] = .{ .name = ":method", .value = method };     fc += 1;
-    fields_buf[fc] = .{ .name = ":path",   .value = path };       fc += 1;
-    fields_buf[fc] = .{ .name = ":scheme", .value = "https" };    fc += 1;
-    fields_buf[fc] = .{ .name = ":authority", .value = "host" };  fc += 1;
+    fields_buf[fc] = .{ .name = ":method", .value = method };
+    fc += 1;
+    fields_buf[fc] = .{ .name = ":path", .value = path };
+    fc += 1;
+    fields_buf[fc] = .{ .name = ":scheme", .value = "https" };
+    fc += 1;
+    fields_buf[fc] = .{ .name = ":authority", .value = "host" };
+    fc += 1;
     const ql = try qpack_enc.encode(fields_buf[0..fc], &qpack_buf, null);
 
     var pos: usize = 0;
