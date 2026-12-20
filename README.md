@@ -1,10 +1,11 @@
 # zhttp3
 
-HTTP/3 framing, QPACK header compression, and an opinionated server layer,
-built on [zquic](https://github.com/ericsssan/zquic).
+HTTP/3 framing, QPACK header compression, and an opinionated server layer in Zig.
 
-> **Status: pre-release / active development.** Phases 1–5 complete.
-> Not ready for production use.
+> **Status: pre-release / active development.** The HTTP/3 connection uses
+> static-only QPACK. Callers provide their own QUIC transport, with
+> [zquic](https://github.com/ericsssan/zquic) as one option. See the
+> [roadmap](#roadmap) for current coverage.
 
 ---
 
@@ -15,12 +16,12 @@ zhttp3 implements the application layer of the HTTP/3 stack:
 ```
 ┌──────────────────────────────────────────────────────┐
 │  src/server/   Handler(Request, Response)            │  ← protocol-agnostic
-│                comptime router, middleware, C API    │
+│                comptime router, middleware          │
 ├──────────────────────────────────────────────────────┤
 │  src/http3/    HTTP/3 framing          RFC 9114      │  ← translates between
 │  src/qpack/    QPACK                   RFC 9204      │    wire and HTTP types
 ├──────────────────────────────────────────────────────┤
-│  zquic         QUIC transport          RFC 9000      │  ← separate library
+│                QUIC transport          RFC 9000      │  ← supplied by caller
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -35,7 +36,6 @@ No frame types, stream IDs, or QPACK state ever reaches handler code.
 - Zero allocation in the hot path (pre-allocated buffers throughout)
 - Comptime router with perfect hash — no runtime dispatch
 - Pluggable handler ABI: Zig native, C/C++/Rust via `.so`, or WASM via wasmtime
-- Designed for modern hardware (AES-NI, io_uring) via the underlying zquic transport
 
 ---
 
@@ -43,32 +43,28 @@ No frame types, stream IDs, or QPACK state ever reaches handler code.
 
 ### Zig
 
-`build.zig.zon`:
-```zig
-.dependencies = .{
-    .zhttp3 = .{
-        .url = "https://github.com/ericsssan/zhttp3/archive/refs/tags/v0.1.0.tar.gz",
-        .hash = "...",
-    },
-},
-```
-
-`build.zig`:
-```zig
-// Full server
-exe.root_module.addImport("zhttp3", b.dependency("zhttp3", .{}).module("server"));
-
-// HTTP/3 framing + QPACK only
-exe.root_module.addImport("http3", b.dependency("zhttp3", .{}).module("http3"));
-```
-
-### C / C++
+Add the dependency from your Zig project:
 
 ```sh
-# Build produces libzhttp3.a and libzhttp3.so
-# Include: include/zhttp3.h
-# Link: -lzhttp3 -lzquic
+zig fetch --save=zhttp3 https://github.com/ericsssan/zhttp3/archive/refs/heads/main.tar.gz
 ```
+
+Use a commit archive URL to pin a specific revision. In `build.zig`, add the
+modules your executable uses:
+
+```zig
+const zhttp3 = b.dependency("zhttp3", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("qpack", zhttp3.module("qpack"));
+exe.root_module.addImport("http3", zhttp3.module("http3"));
+exe.root_module.addImport("server", zhttp3.module("server"));
+```
+
+Import them in Zig with `@import("qpack")`, `@import("http3")`, and
+`@import("server")`. The `http3` connection accepts handlers defined with
+`server.Request` and `server.Response`.
 
 ### Limits
 
@@ -103,11 +99,13 @@ Notes:
 
 | Phase | Scope | Status |
 |-------|-------|--------|
-| 1 | QPACK — static table, Huffman, integer/string encoding, encoder/decoder | ✅ Done |
+| 1 | QPACK | Static encoding and decoding, Huffman, and dynamic table primitives are available. The connection uses static-only encoding and decoding. |
 | 2 | HTTP/3 framing — DATA, HEADERS, SETTINGS, GOAWAY, control streams | ✅ Done |
 | 3 | Server layer — comptime router, handler interface, middleware | ✅ Done |
 | 4 | Server push + graceful shutdown — PUSH_PROMISE, push streams, GOAWAY state machine | ✅ Done |
-| 5 | Connection layer — QPACK + framing + server dispatch wired into a single Connection type | ✅ Done |
+| 5 | Connection layer | `Connection` ties together static QPACK, framing, and server dispatch. The caller supplies QUIC transport. |
+
+See the [implementation roadmap](DESIGN.md#3-implementation-roadmap) for design goals and milestones.
 
 ---
 

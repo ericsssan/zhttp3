@@ -1,7 +1,7 @@
 // Opinionated HTTP/3 server layer — protocol-agnostic.
 // Comptime router, handler ABI, middleware chain.
 
-pub const types = @import("types.zig");
+pub const types = @import("server_types");
 pub const router = @import("router.zig");
 pub const middleware = @import("middleware.zig");
 pub const handlers = struct {

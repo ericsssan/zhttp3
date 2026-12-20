@@ -9,7 +9,7 @@
 //
 // This is an intentionally simple benchmark endpoint, not a production store.
 
-const types = @import("../types.zig");
+const types = @import("server_types");
 const Request = types.Request;
 const Response = types.Response;
 

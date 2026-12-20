@@ -4,31 +4,33 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const http3_mod = b.createModule(.{
+    const http3_mod = b.addModule("http3", .{
         .root_source_file = b.path("src/http3/root.zig"),
         .target = target,
         .optimize = optimize,
     });
 
-    const qpack_mod = b.createModule(.{
+    const qpack_mod = b.addModule("qpack", .{
         .root_source_file = b.path("src/qpack/root.zig"),
         .target = target,
         .optimize = optimize,
     });
 
-    const server_mod = b.createModule(.{
+    const server_mod = b.addModule("server", .{
         .root_source_file = b.path("src/server/root.zig"),
         .target = target,
         .optimize = optimize,
     });
 
-    // connection.zig (within http3_mod) imports qpack and server_types by name.
-    http3_mod.addImport("qpack", qpack_mod);
-    http3_mod.addImport("server_types", b.createModule(.{
+    const server_types_mod = b.createModule(.{
         .root_source_file = b.path("src/server/types.zig"),
         .target = target,
         .optimize = optimize,
-    }));
+    });
+    // Share the same Request and Response types across both public modules.
+    http3_mod.addImport("qpack", qpack_mod);
+    http3_mod.addImport("server_types", server_types_mod);
+    server_mod.addImport("server_types", server_types_mod);
 
     const lib = b.addLibrary(.{
         .name = "zhttp3",
@@ -102,20 +104,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     connection_mod.addImport("qpack", qpack_mod);
-    connection_mod.addImport("server_types", b.createModule(.{
-        .root_source_file = b.path("src/server/types.zig"),
-        .target = target,
-        .optimize = optimize,
-    }));
+    connection_mod.addImport("server_types", server_types_mod);
     const connection_tests = b.addTest(.{ .root_module = connection_mod });
     test_step.dependOn(&b.addRunArtifact(connection_tests).step);
 
     // Server layer modules.
-    const types_mod = b.createModule(.{
-        .root_source_file = b.path("src/server/types.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const router_mod = b.createModule(.{
         .root_source_file = b.path("src/server/router.zig"),
         .target = target,
@@ -126,13 +119,16 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    router_mod.addImport("server_types", server_types_mod);
+    middleware_mod.addImport("server_types", server_types_mod);
+
     // server_mod (root: src/server/root.zig) pulls in all server submodules
     // transitively, including handlers/kv.zig.  Run all server tests via a
     // single step; individual module steps cover types, router, middleware.
     const server_tests = b.addTest(.{ .root_module = server_mod });
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
 
-    const types_tests = b.addTest(.{ .root_module = types_mod });
+    const types_tests = b.addTest(.{ .root_module = server_types_mod });
     test_step.dependOn(&b.addRunArtifact(types_tests).step);
 
     const router_tests = b.addTest(.{ .root_module = router_mod });
