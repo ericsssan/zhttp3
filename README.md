@@ -69,13 +69,19 @@ read the client's [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218) Priority
 header as a `server.Priority`. Urgency ranges from 0 (highest) to 7 (lowest).
 The defaults are urgency 3 and incremental false.
 
-After feeding the client control stream to `processControlBytes`, look up the
-latest request-stream PRIORITY_UPDATE with `conn.requestPriorityUpdate(stream_id)`.
-This optional hint can arrive before the request stream opens. The connection
-keeps hints for the 16 most recently updated request streams. Embedders that
-know the QUIC stream limit can set and update `conn.max_client_request_streams`
-to the cumulative number of client-initiated bidirectional streams permitted.
-Push priority updates are currently ignored.
+After feeding the client control stream to `processControlBytes`, use
+`conn.requestPriorityUpdate(stream_id)` to look up the last valid request-stream
+`PRIORITY_UPDATE` hint. This optional hint is separate from the Priority header
+that `Request.priority()` reads. The embedder decides how to use these values
+when scheduling responses.
+
+A hint can arrive before the request stream opens. It remains available after
+the stream closes until a later valid update replaces it, the connection evicts
+it, or the connection is torn down. The connection keeps hints for the 16 most
+recently updated request streams. Embedders that know the QUIC stream limit can
+set and update `conn.max_client_request_streams` to the cumulative number of
+client-initiated bidirectional streams permitted. Push priority updates are
+currently ignored.
 
 ### Limits
 
