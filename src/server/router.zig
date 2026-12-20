@@ -62,7 +62,10 @@ pub fn Router(comptime routes: anytype) type {
             var ok = true;
             for (0..num_routes) |i| {
                 const slot = fnv1a(seed, keys[i]) & (table_size - 1);
-                if (t[slot] != null) { ok = false; break; }
+                if (t[slot] != null) {
+                    ok = false;
+                    break;
+                }
                 t[slot] = .{ .key = keys[i], .handler = handlers_arr[i] };
             }
             if (ok) {
@@ -133,9 +136,9 @@ fn postHandler(req: *const Request, res: *Response) void {
 }
 
 const TestRouter = Router(.{
-    .{ "GET",  "/hello",   helloHandler },
-    .{ "GET",  "/echo",    echoHandler  },
-    .{ "POST", "/submit",  postHandler  },
+    .{ "GET", "/hello", helloHandler },
+    .{ "GET", "/echo", echoHandler },
+    .{ "POST", "/submit", postHandler },
 });
 
 test "Router: known GET route dispatches correctly" {

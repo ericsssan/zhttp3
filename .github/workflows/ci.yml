@@ -23,6 +23,9 @@ jobs:
         with:
           version: 0.17.0
 
+      - name: Check Zig formatting
+        run: zig fmt --check src build.zig build.zig.zon
+
       - name: Build
         run: zig build
 

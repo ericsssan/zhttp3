@@ -203,8 +203,15 @@ test "processInstruction: insert with literal name" {
     // Value: not Huffman, length=3 = 0x03 0x62 0x61 0x72
     const buf = [_]u8{
         0x45, // 01 H=0 len=5
-        'x', '-', 'f', 'o', 'o',
-        0x03, 'b', 'a', 'r',
+        'x',
+        '-',
+        'f',
+        'o',
+        'o',
+        0x03,
+        'b',
+        'a',
+        'r',
     };
     const consumed = try processInstruction(&buf, &t, &scratch);
     try std.testing.expectEqual(@as(usize, buf.len), consumed);

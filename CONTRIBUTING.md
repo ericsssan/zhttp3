@@ -17,6 +17,12 @@ cd zhttp3
 zig build test
 ```
 
+Use Zig 0.17.0, the version pinned in CI, to run the same formatting check locally.
+
+```sh
+zig fmt --check src build.zig build.zig.zon
+```
+
 ## Code Style
 
 - Follow the style of the surrounding code.
