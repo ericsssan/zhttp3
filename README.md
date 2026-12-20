@@ -83,13 +83,19 @@ set and update `conn.max_client_request_streams` to the cumulative number of
 client-initiated bidirectional streams permitted. Push priority updates are
 currently ignored.
 
+For a request with two or more non-empty DATA frames, `processRequest` joins
+their payloads in order in a buffer owned by the connection. The handler's
+`req.body` slice borrows that buffer until the next `processRequest` call on
+the same connection, provided the connection stays alive at the same address.
+Copy the bytes during the handler if you need to keep them longer. With a
+single non-empty DATA frame, `req.body` borrows the caller's input buffer.
+
 ### Limits
 
-A peer cannot make zhttp3 buffer unbounded data. Limits on input are checked
-from a length prefix, before the bytes it announces are held. Two rows work
-differently. The decoded request field-section check runs after QPACK decoding,
-on a block whose size `Config.max_request_header_block` has already capped.
-The peer field-section check applies to what we send, not to what we receive.
+A peer cannot make zhttp3 buffer unbounded data. Frame payload limits are
+checked from a length prefix, before the bytes it announces are held. Request
+header string capacity is checked during QPACK decoding, and the decoded
+request field-section size is checked after decoding.
 
 | Limit | Default | Over the limit |
 |-------|---------|----------------|
@@ -98,6 +104,7 @@ The peer field-section check applies to what we send, not to what we receive.
 | GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
 | Unknown control-stream frames | skipped as they arrive | never buffered |
 | Request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` |
+| Huffman-decoded request header names and values (`Config.max_header_string_buf`) | 4 KiB total per request | `InvalidHeaders` from `processRequest` before the handler runs |
 | Request body (`Config.max_request_body_size`) | 64 KiB | `BodyTooLarge` |
 | Unknown frames + trailers per request (`Config.max_request_skipped_size`) | 16 KiB | `SkippedFramesTooLarge` |
 | Decoded request field section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge`; the caller chooses the response, e.g. 431 or a stream reset |
@@ -106,6 +113,12 @@ The peer field-section check applies to what we send, not to what we receive.
 
 Notes:
 
+- `Config.max_header_string_buf` is a compile-time scratch capacity. Only
+  Huffman-decoded strings use it. Raw literals borrow the input buffer, and
+  static table entries borrow the table. This capacity can be exceeded even
+  when the encoded block fits `Config.max_request_header_block`. The QPACK
+  decoder returns `BufferTooSmall`, which `processRequest` maps to
+  `InvalidHeaders`. `TooManyHeaders` reports a field count limit.
 - zhttp3 has no client request encoder, so outgoing requests are not checked
   against a field-section limit.
 - `qpack_blocked_streams` is 0, so the decoder never holds blocked header
