@@ -3,7 +3,8 @@
 HTTP/3 framing, QPACK header compression, and an opinionated server layer in Zig.
 
 > **Status: pre-release / active development.** The HTTP/3 connection uses
-> static-only QPACK and expects callers to provide QUIC transport. See the
+> static-only QPACK. Callers provide their own QUIC transport, with
+> [zquic](https://github.com/ericsssan/zquic) as one option. See the
 > [roadmap](#roadmap) for current coverage.
 
 ---
@@ -35,7 +36,6 @@ No frame types, stream IDs, or QPACK state ever reaches handler code.
 - Zero allocation in the hot path (pre-allocated buffers throughout)
 - Comptime router with perfect hash — no runtime dispatch
 - Pluggable handler ABI: Zig native, C/C++/Rust via `.so`, or WASM via wasmtime
-- Designed for modern hardware (AES-NI, io_uring) via the underlying zquic transport
 
 ---
 

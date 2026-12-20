@@ -13,5 +13,6 @@
         "include",
         "LICENSE",
         "README.md",
+        "DESIGN.md",
     },
 }
