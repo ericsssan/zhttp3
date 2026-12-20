@@ -92,7 +92,7 @@ pub fn Router(comptime routes: anytype) type {
             @memcpy(key_buf[method_len + 1 .. method_len + 1 + path_len], req.path);
             const key = key_buf[0 .. method_len + 1 + path_len];
 
-            const slot = fnv1a(SEED, key) & MASK;
+            const slot: usize = @intCast(fnv1a(SEED, key) & MASK);
             if (TABLE[slot]) |e| {
                 if (std.mem.eql(u8, e.key, key)) {
                     e.handler(req, res);

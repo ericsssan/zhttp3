@@ -28,3 +28,7 @@ jobs:
 
       - name: Test
         run: zig build test
+
+      - name: Cross-compile router tests for 32-bit Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: zig build check-router -Dtarget=x86-linux -j4
