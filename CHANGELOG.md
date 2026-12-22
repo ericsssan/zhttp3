@@ -4,6 +4,20 @@
 
 ### Changed (breaking)
 
+- Request validation runs before dispatch after FIN. (#38)
+  - Huffman-decoded strings exceeding `Config.max_header_string_buf` now
+    return `TooManyHeaders` instead of `InvalidHeaders`.
+  - Trailers are decoded and discarded. QPACK decode failures return
+    `InvalidHeaders`. A pseudo-header or Content-Length in trailers returns
+    `InvalidFrame`. Trailer sections share the request's skipped-frame byte
+    budget and have the same decoded field count, Huffman scratch and
+    advertised field-section size limits as the initial headers.
+  - Invalid, repeated or mismatched Content-Length returns `InvalidFrame`.
+    The length comparison excludes CONNECT tunnel bytes.
+  - `connection.requestErrorCode` maps request errors to wire codes. The new
+    `H3Error` QPACK constants are `qpack_decompression_failed`,
+    `qpack_encoder_stream_error` and `qpack_decoder_stream_error`.
+
 - Control-stream parsing uses explicit error sets. (#33, #37)
   - `frame.parseGoaway`, `frame.parseCancelPush`, and
     `frame.parseMaxPushId` return `PayloadError!u64`. Each takes a complete
@@ -47,7 +61,8 @@
   `error.HeaderSectionTooLarge` (the caller chooses the response, e.g. 431),
   and a response or PUSH_PROMISE larger than
   the peer's setting fails with `error.PeerFieldSectionTooLarge` instead of
-  being sent (the caller chooses, e.g. a stream reset with H3_MESSAGE_ERROR). `fieldSectionSize` computes name + value + 32 per field. (#5)
+  being sent. `requestErrorCode` maps a response failure to H3_INTERNAL_ERROR.
+  `fieldSectionSize` computes name + value + 32 per field. (#5)
 - QPACK encoder stream: a name or value string whose declared length exceeds
   the dynamic table capacity is rejected from its length prefix with
   `error.StringTooLarge` (RFC 9204 §4.3.1, §4.3.2). The library does not
