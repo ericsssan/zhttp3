@@ -5,6 +5,7 @@
 ### Changed (breaking)
 
 - Request validation runs before dispatch after FIN. (#38)
+  - The caller must cap its request buffer until FIN; see README Limits.
   - Huffman-decoded strings exceeding `Config.max_header_string_buf` now
     return `TooManyHeaders` instead of `InvalidHeaders`.
   - Trailers are decoded and discarded. QPACK decode failures return

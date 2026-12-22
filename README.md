@@ -107,20 +107,28 @@ Content-Length, or for a pseudo-header or Content-Length in trailers.
 (H3_FRAME_UNEXPECTED) close the connection. The helper maps `Incomplete`
 to H3_REQUEST_INCOMPLETE. The same error covers missing HEADERS and a frame
 cut off at FIN. If a frame was cut off at FIN, the caller must close the
-connection with H3_FRAME_ERROR. Further request validation is tracked in
+connection with H3_FRAME_ERROR. To tell the two apart, walk the buffer from
+offset 0 with `frame.parseHeader`: if a header returns `error.Incomplete` or
+`payload_len` exceeds the remaining bytes (`buf.len - offset - hdr.header_len`),
+a frame was cut off at FIN; if every frame in the buffer is complete (or the
+buffer is empty), no HEADERS frame arrived. Further request validation is tracked in
 [#12](https://github.com/ericsssan/zhttp3/issues/12).
 
 ### Limits
 
 Request limits apply when `processRequest` runs after FIN. Until FIN, stop
-buffering and reset the stream once its byte count exceeds
+buffering and reset the stream with H3_EXCESSIVE_LOAD (and send STOP_SENDING
+to stop the upload) once its byte count exceeds
 `16 + max_request_header_block + max_request_body_size + max_request_skipped_size`
 (about 96 KiB by default). No accepted request is longer. The 16 bytes cover
 the maximum type and length prefix of the initial HEADERS frame.
 
+Control-stream payload limits are checked by `processControlBytes` from each
+frame's length prefix, before the payload is buffered.
+
 | Limit | Default | Over the limit |
 |-------|---------|----------------|
-| Request PRIORITY_UPDATE payload (`max_priority_update_payload_len`) | 16 KiB | `PriorityUpdateTooLarge` → H3_EXCESSIVE_LOAD |
+| Control-stream PRIORITY_UPDATE payload (request streams) (`max_priority_update_payload_len`) | 16 KiB | `PriorityUpdateTooLarge` → H3_EXCESSIVE_LOAD |
 | Control-stream SETTINGS payload (`max_settings_payload_len`) | 16 KiB | `SettingsTooLarge` → H3_EXCESSIVE_LOAD |
 | GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
 | Unknown control-stream frames | skipped as they arrive | never buffered |
