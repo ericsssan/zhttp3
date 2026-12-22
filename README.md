@@ -90,6 +90,13 @@ the same connection, provided the connection stays alive at the same address.
 Copy the bytes during the handler if you need to keep them longer. With a
 single non-empty DATA frame, `req.body` borrows the caller's input buffer.
 
+Before dispatch, `processRequest` decodes any trailer section and checks that
+a single decimal `content-length`, when present, matches the total DATA
+length. Trailer fields are discarded. Use `connection.requestErrorCode(err)`
+to map failures to wire codes. Malformed request semantics are stream errors
+with H3_MESSAGE_ERROR, and QPACK decompression failures close the connection
+with QPACK_DECOMPRESSION_FAILED.
+
 ### Limits
 
 A peer cannot make zhttp3 buffer unbounded data. Frame payload limits are
@@ -104,7 +111,7 @@ request field-section size is checked after decoding.
 | GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
 | Unknown control-stream frames | skipped as they arrive | never buffered |
 | Request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` |
-| Huffman-decoded request header names and values (`Config.max_header_string_buf`) | 4 KiB total per request | `InvalidHeaders` from `processRequest` before the handler runs |
+| Huffman-decoded names and values (`Config.max_header_string_buf`) | 4 KiB per header or trailer section | `TooManyHeaders`; the caller may respond 431 |
 | Request body (`Config.max_request_body_size`) | 64 KiB | `BodyTooLarge` |
 | Unknown frames + trailers per request (`Config.max_request_skipped_size`) | 16 KiB | `SkippedFramesTooLarge` |
 | Decoded request field section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge`; the caller chooses the response, e.g. 431 or a stream reset |
@@ -118,7 +125,7 @@ Notes:
   static table entries borrow the table. This capacity can be exceeded even
   when the encoded block fits `Config.max_request_header_block`. The QPACK
   decoder returns `BufferTooSmall`, which `processRequest` maps to
-  `InvalidHeaders`. `TooManyHeaders` reports a field count limit.
+  `TooManyHeaders`, the same error used for field count limits.
 - zhttp3 has no client request encoder, so outgoing requests are not checked
   against a field-section limit.
 - `qpack_blocked_streams` is 0, so the decoder never holds blocked header

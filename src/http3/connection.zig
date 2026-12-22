@@ -119,20 +119,19 @@ pub const Error = error{
     /// Expected a different frame type. On the control stream: a frame type
     /// that is not allowed there (H3_FRAME_UNEXPECTED).
     UnexpectedFrame,
-    /// QPACK decoding of request headers failed.
+    /// QPACK decoding of request headers or trailers failed.
     InvalidHeaders,
-    /// The request has more header fields than Config.max_header_fields, or
-    /// more regular header fields than server_types.Headers can hold
-    /// (MAX_HEADERS). The caller may respond 431 (Request Header Fields Too
-    /// Large) or reset the stream — RFC 9114 §4.2.2.
+    /// A request field section exceeds the field count or Huffman scratch
+    /// capacity, or its regular headers exceed server_types.MAX_HEADERS.
+    /// The caller may respond 431 or reset the stream — RFC 9114 §4.2.2.
     TooManyHeaders,
     /// Peer sent SETTINGS twice on the control stream (H3_FRAME_UNEXPECTED).
     DuplicateSettings,
     /// Non-SETTINGS frame arrived before the peer's first SETTINGS frame
     /// (H3_MISSING_SETTINGS).
     MissingSettings,
-    /// A frame payload was malformed: truncated, or with trailing bytes
-    /// (H3_FRAME_ERROR).
+    /// A control frame payload was malformed (H3_FRAME_ERROR), or
+    /// processRequest found malformed request semantics (H3_MESSAGE_ERROR).
     InvalidFrame,
     /// A SETTINGS frame repeated an identifier or used one reserved from
     /// HTTP/2 (H3_SETTINGS_ERROR).
@@ -207,6 +206,30 @@ pub fn controlErrorCode(err: ControlError) H3Error {
         error.InvalidSettings => .settings_error,
         error.InvalidId => .id_error,
         error.SettingsTooLarge, error.PriorityUpdateTooLarge => .excessive_load,
+    };
+}
+
+/// Returns the HTTP/3 or QPACK code for an error from `processRequest`.
+/// InvalidHeaders and UnexpectedFrame are connection errors. InvalidFrame
+/// identifies a malformed message and is a stream error. For local size
+/// limits, an HTTP error response (431 for fields, 413 for content) may be
+/// preferable to using the returned code. Incomplete permits a retry while
+/// bytes are still arriving. At FIN, use H3_FRAME_ERROR if the transport
+/// knows a frame was truncated (RFC 9114 §7.1).
+pub fn requestErrorCode(err: Error) H3Error {
+    return switch (err) {
+        error.InvalidFrame, error.PeerFieldSectionTooLarge => .message_error,
+        error.InvalidHeaders => H3Error.qpack_decompression_failed,
+        error.UnexpectedFrame => .frame_unexpected,
+        error.Incomplete => .request_incomplete,
+        error.RequestRejected => .request_rejected,
+        error.HeaderBlockTooLarge,
+        error.HeaderSectionTooLarge,
+        error.TooManyHeaders,
+        error.BodyTooLarge,
+        error.SkippedFramesTooLarge,
+        => .excessive_load,
+        else => .internal_error,
     };
 }
 
@@ -524,8 +547,8 @@ pub fn Connection(comptime cfg: Config) type {
         ///         frame, zero or more DATA frames, and an optional trailing
         ///         HEADERS frame (trailer section). Frames of unknown type
         ///         may appear anywhere and are skipped (§9). The handler gets
-        ///         the payloads of every DATA frame joined in order. Trailers
-        ///         are accepted but not passed to the handler.
+        ///         the payloads of every DATA frame joined in order. Trailer
+        ///         fields are decoded and discarded.
         ///
         /// Errors, all returned before the handler runs:
         ///   Incomplete     in_buf ends partway through a frame, or holds no
@@ -543,6 +566,10 @@ pub fn Connection(comptime cfg: Config) type {
         ///   SkippedFramesTooLarge  the unknown frames, trailers and frame
         ///                  headers add up to more than
         ///                  Config.max_request_skipped_size.
+        ///   InvalidHeaders  QPACK could not decompress a field section.
+        ///   InvalidFrame  invalid, repeated, or mismatched Content-Length,
+        ///                 or a pseudo-header or Content-Length in trailers.
+        ///   TooManyHeaders / HeaderSectionTooLarge  decoded field limits.
         /// Frame types and all three size limits are checked from each frame
         /// header, before its payload has to be present, so a peer cannot
         /// keep the caller buffering with a huge declared length on any frame.
@@ -563,21 +590,16 @@ pub fn Connection(comptime cfg: Config) type {
         ) Error!usize {
             // -- 1. Walk the frames: HEADERS block, body, trailers -----------
             const msg = try self.parseRequestFrames(in_buf);
-            const header_block_start = msg.header_block_start;
-            const header_block_end = msg.header_block_end;
 
-            // -- 2. QPACK-decode the header block (static-only) ---------------
-            const field_count = qpack_dec.decode(
-                in_buf[header_block_start..header_block_end],
-                &self.req_fields,
-                &self.req_strings,
-                null, // static-only
-            ) catch |err| return switch (err) {
-                error.TooManyFields => error.TooManyHeaders,
-                else => error.InvalidHeaders,
-            };
-            if (fieldSectionSize(self.req_fields[0..field_count]) > self.local_settings.max_field_section_size)
-                return error.HeaderSectionTooLarge;
+            // -- 2. Decode trailers first so the initial fields can reuse
+            //       the same scratch and stay live through the handler.
+            if (msg.trailers) |block| {
+                for (try self.decodeRequestFields(block)) |f| {
+                    if (std.mem.startsWith(u8, f.name, ":") or std.ascii.eqlIgnoreCase(f.name, "content-length"))
+                        return error.InvalidFrame;
+                }
+            }
+            const fields = try self.decodeRequestFields(msg.headers);
 
             // -- 3. Build Request from decoded pseudo-headers + regular headers
             var req: Request = .{
@@ -587,7 +609,8 @@ pub fn Connection(comptime cfg: Config) type {
                 .headers = .{},
                 .body = "",
             };
-            for (self.req_fields[0..field_count]) |f| {
+            var seen_content_length = false;
+            for (fields) |f| {
                 if (std.mem.eql(u8, f.name, ":method")) {
                     req.method = f.value;
                 } else if (std.mem.eql(u8, f.name, ":path")) {
@@ -598,6 +621,17 @@ pub fn Connection(comptime cfg: Config) type {
                         req.path = f.value;
                     }
                 } else if (!std.mem.startsWith(u8, f.name, ":")) {
+                    if (std.ascii.eqlIgnoreCase(f.name, "content-length")) {
+                        // RFC 9110 §8.6 permits rejecting duplicate values,
+                        // including identical values combined into one line.
+                        if (seen_content_length or f.value.len == 0) return error.InvalidFrame;
+                        for (f.value) |c| {
+                            if (!std.ascii.isDigit(c)) return error.InvalidFrame;
+                        }
+                        const length = std.fmt.parseInt(u64, f.value, 10) catch return error.InvalidFrame;
+                        if (length != msg.body.len) return error.InvalidFrame;
+                        seen_content_length = true;
+                    }
                     req.headers.add(f.name, f.value) catch return error.TooManyHeaders;
                 }
                 // :scheme, :authority — consumed by HTTP/3 framing, not passed to handler
@@ -671,12 +705,23 @@ pub fn Connection(comptime cfg: Config) type {
             return out_pos;
         }
 
+        fn decodeRequestFields(self: *Self, block: []const u8) Error![]const QpackField {
+            const count = qpack_dec.decode(block, &self.req_fields, &self.req_strings, null) catch |err| return switch (err) {
+                error.TooManyFields, error.BufferTooSmall => error.TooManyHeaders,
+                else => error.InvalidHeaders,
+            };
+            const fields = self.req_fields[0..count];
+            if (fieldSectionSize(fields) > self.local_settings.max_field_section_size)
+                return error.HeaderSectionTooLarge;
+            return fields;
+        }
+
         /// Where the parts of a request stream are, as found by
         /// `parseRequestFrames`.
         const RequestFrames = struct {
-            /// The QPACK header block of the first HEADERS frame, in_buf[start..end].
-            header_block_start: usize,
-            header_block_end: usize,
+            /// The QPACK blocks of the first and optional trailing HEADERS.
+            headers: []const u8,
+            trailers: ?[]const u8,
             /// Every DATA payload joined in order: a slice of in_buf when at
             /// most one DATA frame is non-empty, otherwise of `req_body`.
             body: []const u8,
@@ -685,8 +730,8 @@ pub fn Connection(comptime cfg: Config) type {
         /// Walk every frame of a request stream — RFC 9114 §4.1, §7.2, §9.
         /// See `processRequest` for the rules and errors.
         fn parseRequestFrames(self: *Self, in_buf: []const u8) Error!RequestFrames {
-            var header_block: ?[2]usize = null;
-            var seen_trailers = false;
+            var headers: ?[]const u8 = null;
+            var trailers: ?[]const u8 = null;
             var body: []const u8 = "";
             // True once `body` points into req_body rather than in_buf.
             var body_joined = false;
@@ -702,16 +747,16 @@ pub fn Connection(comptime cfg: Config) type {
 
                 // Checks that need only the frame header.
                 const is_request_headers = hdr.frame_type == frame.FrameType.headers and
-                    header_block == null;
+                    headers == null;
                 switch (hdr.frame_type) {
                     frame.FrameType.headers => {
-                        if (seen_trailers) return error.UnexpectedFrame;
+                        if (trailers != null) return error.UnexpectedFrame;
                         // Compared as u64 so a wire length is never cast down.
                         if (is_request_headers and hdr.payload_len > cfg.max_request_header_block)
                             return error.HeaderBlockTooLarge;
                     },
                     frame.FrameType.data => {
-                        if (header_block == null or seen_trailers) return error.UnexpectedFrame;
+                        if (headers == null or trailers != null) return error.UnexpectedFrame;
                         // body.len <= max_request_body_size, so no underflow;
                         // compared as u64 so a wire length is never cast down.
                         if (hdr.payload_len > cfg.max_request_body_size - body.len)
@@ -741,16 +786,10 @@ pub fn Connection(comptime cfg: Config) type {
 
                 switch (hdr.frame_type) {
                     frame.FrameType.headers => {
-                        if (header_block == null) {
-                            header_block = .{ payload_start, payload_end };
+                        if (is_request_headers) {
+                            headers = payload;
                         } else {
-                            // Trailer section. Request has no field for it, so
-                            // it is skipped without QPACK decoding: malformed
-                            // trailers, pseudo-header fields included, are
-                            // accepted silently. When Request gains a trailers
-                            // field, decode and validate them here — RFC 9114
-                            // §4.1.2 makes such a message malformed.
-                            seen_trailers = true;
+                            trailers = payload;
                         }
                     },
                     frame.FrameType.data => if (payload.len > 0) {
@@ -771,8 +810,7 @@ pub fn Connection(comptime cfg: Config) type {
                 pos = payload_end;
             }
 
-            const hb = header_block orelse return error.Incomplete;
-            return .{ .header_block_start = hb[0], .header_block_end = hb[1], .body = body };
+            return .{ .headers = headers orelse return error.Incomplete, .trailers = trailers, .body = body };
         }
 
         // ---- Server push ----------------------------------------------------
@@ -1968,8 +2006,12 @@ const FrameWriter = struct {
     /// A trailing HEADERS frame (trailer section) with one field.
     fn addTrailers(w: *FrameWriter, name: []const u8, value: []const u8) !void {
         const fields = [_]QpackField{.{ .name = name, .value = value }};
+        try w.addFields(&fields);
+    }
+
+    fn addFields(w: *FrameWriter, fields: []const QpackField) !void {
         var block: [256]u8 = undefined;
-        const n = try qpack_enc.encode(&fields, &block, null);
+        const n = try qpack_enc.encode(fields, &block, null);
         try w.add(frame.FrameType.headers, block[0..n]);
     }
 
@@ -2093,6 +2135,136 @@ test "Connection.processRequest: trailers with no body (#6)" {
     _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
     try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
     try std.testing.expectEqualStrings("", BodyCapture.seen());
+}
+
+test "request validation #38: trailers are decoded and checked before dispatch" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var out_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addRequestHeaders("POST", "/upload");
+    try w.add(frame.FrameType.data, "body");
+    const before_trailers = w.pos;
+
+    // A QPACK prefix requires both a Required Insert Count and a Delta Base.
+    try w.add(frame.FrameType.headers, &.{0x00});
+    BodyCapture.reset();
+    try std.testing.expectError(error.InvalidHeaders, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+
+    for ([_][]const u8{ ":path", "content-length" }) |name| {
+        w.pos = before_trailers;
+        try w.addTrailers(name, "4");
+        try std.testing.expectError(error.InvalidFrame, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
+        try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+    }
+
+    w.pos = before_trailers;
+    try w.addTrailers("x-checksum", "abc123");
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+    try std.testing.expectEqualStrings("body", BodyCapture.seen());
+}
+
+test "request validation #38: Content-Length describes the whole request body" {
+    const cases = [_]struct {
+        method: []const u8 = "POST",
+        body: []const u8 = "abcdef",
+        value: []const u8,
+        duplicate: ?[]const u8 = null,
+        valid: bool = false,
+    }{
+        .{ .value = "6", .valid = true },
+        .{ .value = "006", .valid = true },
+        .{ .value = "3" },
+        .{ .value = "7" },
+        .{ .value = "6", .duplicate = "6" },
+        .{ .value = "6", .duplicate = "7" },
+        .{ .value = "6, 6" },
+        .{ .value = "6, 7" },
+        .{ .value = "" },
+        .{ .value = "six" },
+        .{ .value = "+6" },
+        .{ .value = "0_6" },
+        .{ .value = "18446744073709551622" }, // 2^64 + 6
+        .{ .method = "HEAD", .body = "", .value = "0", .valid = true },
+        .{ .method = "HEAD", .body = "", .value = "6" },
+        .{ .body = "", .value = "0", .valid = true },
+    };
+    var conn: DefaultConn = .{};
+    var out_buf: [512]u8 = undefined;
+    for (cases) |c| {
+        var in_buf: [512]u8 = undefined;
+        var w: FrameWriter = .{ .buf = &in_buf };
+        var fields: [6]QpackField = undefined;
+        fields[0..4].* = requestFields();
+        fields[0].value = c.method;
+        fields[4] = .{ .name = "content-length", .value = c.value };
+        var field_count: usize = 5;
+        if (c.duplicate) |value| {
+            fields[5] = .{ .name = "content-length", .value = value };
+            field_count += 1;
+        }
+        try w.addFields(fields[0..field_count]);
+        if (c.body.len > 0) {
+            const mid = c.body.len / 2;
+            try w.add(frame.FrameType.data, c.body[0..mid]);
+            try w.add(frame.FrameType.data, "");
+            try w.add(frame.FrameType.data, c.body[mid..]);
+        }
+        BodyCapture.reset();
+        if (c.valid) {
+            _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+            try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+            try std.testing.expectEqualStrings(c.body, BodyCapture.seen());
+        } else {
+            try std.testing.expectError(error.InvalidFrame, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
+            try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+        }
+    }
+}
+
+test "request validation #38: Huffman scratch exhaustion maps to TooManyHeaders" {
+    const value = "aaaaaaaaaaaaaaaa";
+    var in_buf: [512]u8 = undefined;
+    var out_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    // Static pseudo-headers and a static name reference leave only the
+    // Huffman value using scratch. Its decoded size is 16 bytes.
+    const fields = requestFields();
+    const headers = fields[0..3].* ++ [_]QpackField{.{ .name = ":authority", .value = value }};
+    try w.addFields(&headers);
+    const hdr = try frame.parseHeader(w.bytes());
+    try std.testing.expect(hdr.payload_len < 64);
+
+    var tight: Connection(.{ .max_request_header_block = 64, .max_header_string_buf = value.len - 1 }) = .{};
+    BodyCapture.reset();
+    try std.testing.expectError(error.TooManyHeaders, tight.processRequest(w.bytes(), &out_buf, BodyCapture.h));
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+
+    var fits: Connection(.{ .max_request_header_block = 64, .max_header_string_buf = value.len }) = .{};
+    _ = try fits.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+}
+
+test "request validation #38: requestErrorCode maps request failures to wire codes" {
+    const cases = [_]struct { err: Error, code: u64 }{
+        .{ .err = error.InvalidFrame, .code = 0x010e },
+        .{ .err = error.InvalidHeaders, .code = 0x0200 },
+        .{ .err = error.UnexpectedFrame, .code = 0x0105 },
+        .{ .err = error.Incomplete, .code = 0x010d },
+        .{ .err = error.TooManyHeaders, .code = 0x0107 },
+        .{ .err = error.HeaderSectionTooLarge, .code = 0x0107 },
+        .{ .err = error.HeaderBlockTooLarge, .code = 0x0107 },
+        .{ .err = error.BodyTooLarge, .code = 0x0107 },
+        .{ .err = error.SkippedFramesTooLarge, .code = 0x0107 },
+        .{ .err = error.PeerFieldSectionTooLarge, .code = 0x010e },
+        .{ .err = error.BufferTooSmall, .code = 0x0102 },
+        .{ .err = error.RequestRejected, .code = 0x010b },
+    };
+    for (cases) |c| try std.testing.expectEqual(c.code, @backingInt(requestErrorCode(c.err)));
+    try std.testing.expectEqual(@as(u64, 0x0201), @backingInt(H3Error.qpack_encoder_stream_error));
+    try std.testing.expectEqual(@as(u64, 0x0202), @backingInt(H3Error.qpack_decoder_stream_error));
 }
 
 test "Connection.processRequest: DATA or HEADERS after trailers is FRAME_UNEXPECTED (#6)" {
