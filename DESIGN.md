@@ -122,6 +122,9 @@ identifies a malformed frame payload and maps to H3_FRAME_ERROR. On a
 request stream it identifies malformed message semantics and maps to
 H3_MESSAGE_ERROR.
 
+If trailer validation fails, an error decoding the initial headers or
+checking their field limits takes precedence over the trailer error.
+
 | Request-stream condition | Zig error | Wire code and scope |
 |---|---|---|
 | Invalid, repeated or mismatched Content-Length, or a pseudo-header or Content-Length in trailers | `InvalidFrame` | H3_MESSAGE_ERROR, stream |

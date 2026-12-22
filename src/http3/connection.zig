@@ -46,15 +46,15 @@ const H3Error = error_code.H3Error;
 
 /// Compile-time configuration — all buffer sizes fixed, no heap allocation.
 pub const Config = struct {
-    /// Maximum number of decoded header fields per request, pseudo-header
-    /// fields included. At most `max_header_fields_limit`.
+    /// Maximum decoded field count per header or trailer section, including
+    /// pseudo-header fields. At most `max_header_fields_limit`.
     max_header_fields: usize = 64,
     /// Scratch buffer size for QPACK Huffman-decoded strings (per field section).
     max_header_string_buf: usize = 4096,
     /// Largest encoded QPACK header block, the payload of the request's first
     /// HEADERS frame, that `processRequest` accepts. A larger one fails with
-    /// `error.HeaderBlockTooLarge`, checked from the frame header before the
-    /// block has arrived, so a peer cannot keep the caller buffering one.
+    /// `error.HeaderBlockTooLarge` when `processRequest` runs after FIN.
+    /// See `processRequest` for the caller's pre-FIN buffer limit.
     max_request_header_block: usize = 16 * 1024,
     /// Largest request body, summed over every DATA frame, that
     /// `processRequest` accepts; a larger one fails with `error.BodyTooLarge`.
@@ -63,9 +63,8 @@ pub const Config = struct {
     max_request_body_size: usize = 64 * 1024,
     /// Largest number of request-stream bytes `processRequest` reads and
     /// discards: the payloads of unknown or reserved frame types and of the
-    /// trailer section, plus the type and length fields of every frame after
-    /// the first HEADERS frame. They must be buffered whole like the body, so
-    /// they are bounded too; over this, `error.SkippedFramesTooLarge`.
+    /// trailer section, plus the type and length fields of every frame except
+    /// the first HEADERS frame. Over this, `error.SkippedFramesTooLarge`.
     ///
     /// DATA frame headers count here as well (2 bytes or more each), so the
     /// number of DATA frames per request is bounded: a body sent as 1-byte
@@ -99,10 +98,10 @@ pub const Error = error{
     /// H3_REQUEST_REJECTED or H3_EXCESSIVE_LOAD — RFC 9114 §8.1.
     BodyTooLarge,
     /// The unknown frames, trailers and frame headers on a request stream add
-    /// up to more than Config.max_request_skipped_size. The caller may close the
+    /// up to more than Config.max_request_skipped_size. Close the
     /// connection with H3_EXCESSIVE_LOAD — RFC 9114 §10.5.
     SkippedFramesTooLarge,
-    /// The decoded request header section is larger than our advertised
+    /// A decoded request header or trailer section is larger than our advertised
     /// SETTINGS_MAX_FIELD_SECTION_SIZE, measured as in RFC 9114 §4.2.2 (name +
     /// value + 32 per field). The caller may respond 431 (Request Header
     /// Fields Too Large) or reset the stream.
@@ -212,10 +211,10 @@ pub fn controlErrorCode(err: ControlError) H3Error {
 /// error (H3_MESSAGE_ERROR). InvalidHeaders (QPACK_DECOMPRESSION_FAILED) and
 /// UnexpectedFrame (H3_FRAME_UNEXPECTED) are connection errors. For header
 /// and body limits, use an HTTP 431 or 413 response or a stream reset with
-/// H3_EXCESSIVE_LOAD. The skipped-frame budget can warrant a connection
-/// close with H3_EXCESSIVE_LOAD. Incomplete maps to H3_REQUEST_INCOMPLETE
-/// when HEADERS is missing. If a frame was cut off at FIN, close the
-/// connection with H3_FRAME_ERROR (RFC 9114 §7.1).
+/// H3_EXCESSIVE_LOAD. For SkippedFramesTooLarge, close the connection with
+/// H3_EXCESSIVE_LOAD. Incomplete maps to H3_REQUEST_INCOMPLETE and also
+/// covers a frame cut off at FIN. For a cut-off frame use H3_FRAME_ERROR
+/// and close the connection (RFC 9114 §7.1).
 /// QPACK codes have no tag name. Log the integer value or use
 /// `std.enums.tagName`, which returns null for these codes.
 pub fn requestErrorCode(err: Error) H3Error {
@@ -547,6 +546,12 @@ pub fn Connection(comptime cfg: Config) type {
         /// Dispatch a buffered request once the peer's sending direction has
         /// ended with FIN. The DATA length is final only then.
         ///
+        /// Request limits are checked when this function runs. Until FIN,
+        /// stop buffering and reset the stream once its byte count exceeds
+        /// `16 + max_request_header_block + max_request_body_size + max_request_skipped_size`
+        /// (about 96 KiB by default). No accepted request is longer. The 16
+        /// bytes cover the maximum type and length prefix of initial HEADERS.
+        ///
         /// in_buf: raw bytes of the request stream — RFC 9114 §4.1: a HEADERS
         ///         frame, zero or more DATA frames, and an optional trailing
         ///         HEADERS frame (trailer section). Frames of unknown type
@@ -578,11 +583,11 @@ pub fn Connection(comptime cfg: Config) type {
         ///                 Stream error H3_MESSAGE_ERROR.
         ///   TooManyHeaders / HeaderSectionTooLarge  decoded field limits.
         /// Field and body limits apply to the request stream. Use 431 or 413
-        /// or reset with H3_EXCESSIVE_LOAD. The skipped-frame budget can
-        /// warrant closing the connection with H3_EXCESSIVE_LOAD.
-        /// Frame types and all three size limits are checked from each frame
-        /// header, before its payload has to be present, so a peer cannot
-        /// keep the caller buffering with a huge declared length on any frame.
+        /// or reset with H3_EXCESSIVE_LOAD. For SkippedFramesTooLarge,
+        /// close the connection with H3_EXCESSIVE_LOAD.
+        ///
+        /// BufferTooSmall and PeerFieldSectionTooLarge are returned after
+        /// the handler runs. Do not process the request again.
         ///
         /// out_buf: destination for response stream bytes.  Written in order:
         ///         PUSH_PROMISE frames (one per queued push, if any)
@@ -605,8 +610,8 @@ pub fn Connection(comptime cfg: Config) type {
             //       the same scratch and stay live through the handler.
             if (msg.trailers) |block| {
                 self.validateRequestTrailers(block) catch |err| {
-                    // An undecodable initial block takes precedence over a
-                    // trailer error. The success path decodes each block once.
+                    // Errors decoding the initial headers or checking their
+                    // field limits take precedence over the trailer error.
                     _ = try self.decodeRequestFields(msg.headers);
                     return err;
                 };
@@ -2318,6 +2323,53 @@ test "request validation #38: Huffman scratch exhaustion maps to TooManyHeaders"
     try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
 }
 
+test "request validation #38: a request at the whole-stream byte limit is accepted" {
+    // Static QPACK fields for GET, https, /, and a literal authority value.
+    const block = [_]u8{ 0, 0, 0xd1, 0xd7, 0xc1, 0x50, 4, 'h', 'o', 's', 't' };
+    const cfg: Config = .{
+        .max_request_header_block = block.len,
+        .max_request_body_size = 4,
+        .max_request_skipped_size = 2,
+    };
+    var conn: Connection(cfg) = .{};
+    var in_buf: [64]u8 = undefined;
+    var out_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    // Use eight-byte varints for both the HEADERS type and length.
+    const prefix = [_]u8{ 0xc0, 0, 0, 0, 0, 0, 0, frame.FrameType.headers, 0xc0, 0, 0, 0, 0, 0, 0, block.len };
+    @memcpy(in_buf[0..prefix.len], &prefix);
+    @memcpy(in_buf[prefix.len..][0..block.len], &block);
+    w.pos = prefix.len + block.len;
+    try w.add(frame.FrameType.data, "body");
+    try std.testing.expectEqual(16 + cfg.max_request_header_block + cfg.max_request_body_size + cfg.max_request_skipped_size, w.bytes().len);
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+    try std.testing.expectEqualStrings("body", BodyCapture.seen());
+}
+
+test "request validation #38: the advertised field-section limit applies to trailers" {
+    const value: [192]u8 = @splat('a');
+    const trailer = [_]QpackField{.{ .name = "x-checksum", .value = &value }};
+    const limit = fieldSectionSize(&trailer);
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var out_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addFields(&requestFields());
+    try w.addFields(&trailer);
+
+    conn.init(.{ .max_field_section_size = limit });
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+
+    conn.init(.{ .max_field_section_size = limit - 1 });
+    BodyCapture.reset();
+    try std.testing.expectError(error.HeaderSectionTooLarge, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
+}
+
 test "request validation #38: requestErrorCode maps request failures to wire codes" {
     const cases = [_]struct { err: Error, code: u64 }{
         .{ .err = error.InvalidFrame, .code = 0x010e },
@@ -2505,9 +2557,8 @@ test "Connection.processRequest: body over max_request_body_size returns BodyToo
 }
 
 test "Connection.processRequest: oversized DATA frame is rejected from its header alone (#6)" {
-    // The caller must not be told to keep buffering (Incomplete) a body that
-    // can never be accepted: the limit is checked against the frame's
-    // declared length before its payload arrives. 2^62-1 also checks that the
+    // Check the declared length even when the payload is missing.
+    // Using 2^62-1 also checks that the
     // length is compared without a usize cast (32-bit targets, #2).
     var conn: DefaultConn = .{};
     var in_buf: [512]u8 = undefined;
@@ -2564,8 +2615,8 @@ test "Connection.processRequest: unknown frames and trailers are bounded by max_
 }
 
 test "Connection.processRequest: huge unknown frame or trailers rejected from the header alone (#6)" {
-    // Skipping unknown frames must not let a peer keep the caller buffering
-    // (Incomplete) without bound. 2^62-1 also checks the length is compared
+    // Check the skipped-frame limit even when the payload is missing.
+    // Using 2^62-1 also checks the length is compared
     // without a usize cast (32-bit targets, #2).
     var conn: DefaultConn = .{};
     var out_buf: [512]u8 = undefined;
@@ -2602,8 +2653,7 @@ test "Connection.processRequest: floods of empty frames are bounded (#6)" {
 }
 
 test "Connection.processRequest: header block over max_request_header_block, no payload yet (#6)" {
-    // The caller must not be told to keep buffering (Incomplete) a header
-    // block that can never be accepted: only the frame header is present.
+    // Check the declared block length when only the frame header is present.
     var conn: Connection(.{ .max_request_header_block = 100 }) = .{};
     var out_buf: [512]u8 = undefined;
     var in_buf: [64]u8 = undefined;

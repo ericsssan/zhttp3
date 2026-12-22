@@ -93,22 +93,30 @@ single non-empty DATA frame, `req.body` borrows the caller's input buffer.
 Call `processRequest` for dispatch after receiving FIN from the peer. It
 decodes and discards trailers and checks that any `content-length` is a
 single decimal value matching the total DATA length. CONNECT tunnel bytes are
-excluded from the comparison.
+excluded from the comparison. Omit Content-Length when forwarding a CONNECT
+request.
+
+If trailer validation fails, an error decoding the initial headers or
+checking their field limits takes precedence. This includes `TooManyHeaders`
+and `HeaderSectionTooLarge`.
 
 Use `connection.requestErrorCode(err)` for request errors. `InvalidFrame`
 is a stream error (H3_MESSAGE_ERROR) for an invalid, repeated or mismatched
 Content-Length, or for a pseudo-header or Content-Length in trailers.
 `InvalidHeaders` (QPACK_DECOMPRESSION_FAILED) and `UnexpectedFrame`
-(H3_FRAME_UNEXPECTED) close the connection. A frame cut off at FIN closes
-the connection with H3_FRAME_ERROR. Further request validation is tracked
-in [#12](https://github.com/ericsssan/zhttp3/issues/12).
+(H3_FRAME_UNEXPECTED) close the connection. The helper maps `Incomplete`
+to H3_REQUEST_INCOMPLETE. The same error covers missing HEADERS and a frame
+cut off at FIN. If a frame was cut off at FIN, the caller must close the
+connection with H3_FRAME_ERROR. Further request validation is tracked in
+[#12](https://github.com/ericsssan/zhttp3/issues/12).
 
 ### Limits
 
-A peer cannot make zhttp3 buffer unbounded data. Frame payload limits are
-checked from a length prefix, before the bytes it announces are held. Request
-header string capacity is checked during QPACK decoding, and the decoded
-request field-section size is checked after decoding.
+Request limits apply when `processRequest` runs after FIN. Until FIN, stop
+buffering and reset the stream once its byte count exceeds
+`16 + max_request_header_block + max_request_body_size + max_request_skipped_size`
+(about 96 KiB by default). No accepted request is longer. The 16 bytes cover
+the maximum type and length prefix of the initial HEADERS frame.
 
 | Limit | Default | Over the limit |
 |-------|---------|----------------|
