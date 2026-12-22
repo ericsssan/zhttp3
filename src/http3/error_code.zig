@@ -28,7 +28,8 @@ pub const H3Error = enum(u64) {
     version_fallback = 0x0110,
     _,
 
-    // RFC 9204 §6. Keep the named HTTP/3 enum tags stable for callers.
+    /// RFC 9204 §6. QPACK constants have no tag name. Log the integer value
+    /// or use `std.enums.tagName`, which returns null for these codes.
     pub const qpack_decompression_failed: H3Error = @fromBackingInt(@intCast(0x0200));
     pub const qpack_encoder_stream_error: H3Error = @fromBackingInt(@intCast(0x0201));
     pub const qpack_decoder_stream_error: H3Error = @fromBackingInt(@intCast(0x0202));

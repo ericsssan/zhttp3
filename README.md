@@ -90,12 +90,18 @@ the same connection, provided the connection stays alive at the same address.
 Copy the bytes during the handler if you need to keep them longer. With a
 single non-empty DATA frame, `req.body` borrows the caller's input buffer.
 
-Before dispatch, `processRequest` decodes any trailer section and checks that
-a single decimal `content-length`, when present, matches the total DATA
-length. Trailer fields are discarded. Use `connection.requestErrorCode(err)`
-to map failures to wire codes. Malformed request semantics are stream errors
-with H3_MESSAGE_ERROR, and QPACK decompression failures close the connection
-with QPACK_DECOMPRESSION_FAILED.
+Call `processRequest` for dispatch after receiving FIN from the peer. It
+decodes and discards trailers and checks that any `content-length` is a
+single decimal value matching the total DATA length. CONNECT tunnel bytes are
+excluded from the comparison.
+
+Use `connection.requestErrorCode(err)` for request errors. `InvalidFrame`
+is a stream error (H3_MESSAGE_ERROR) for an invalid, repeated or mismatched
+Content-Length, or for a pseudo-header or Content-Length in trailers.
+`InvalidHeaders` (QPACK_DECOMPRESSION_FAILED) and `UnexpectedFrame`
+(H3_FRAME_UNEXPECTED) close the connection. A frame cut off at FIN closes
+the connection with H3_FRAME_ERROR. Further request validation is tracked
+in [#12](https://github.com/ericsssan/zhttp3/issues/12).
 
 ### Limits
 
@@ -110,12 +116,13 @@ request field-section size is checked after decoding.
 | Control-stream SETTINGS payload (`max_settings_payload_len`) | 16 KiB | `SettingsTooLarge` → H3_EXCESSIVE_LOAD |
 | GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
 | Unknown control-stream frames | skipped as they arrive | never buffered |
-| Request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` |
-| Huffman-decoded names and values (`Config.max_header_string_buf`) | 4 KiB per header or trailer section | `TooManyHeaders`; the caller may respond 431 |
-| Request body (`Config.max_request_body_size`) | 64 KiB | `BodyTooLarge` |
-| Unknown frames + trailers per request (`Config.max_request_skipped_size`) | 16 KiB | `SkippedFramesTooLarge` |
-| Decoded request field section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge`; the caller chooses the response, e.g. 431 or a stream reset |
-| Response / PUSH_PROMISE field section vs the peer's `max_field_section_size` | peer's setting | `PeerFieldSectionTooLarge`, nothing is sent; the caller chooses, e.g. reset the stream with H3_MESSAGE_ERROR |
+| Initial request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` → 431 or stream reset with H3_EXCESSIVE_LOAD |
+| Decoded field count (`Config.max_header_fields`) | 64 per header or trailer section | `TooManyHeaders` → 431 or stream reset with H3_EXCESSIVE_LOAD |
+| Huffman-decoded names and values (`Config.max_header_string_buf`) | 4 KiB per header or trailer section | `TooManyHeaders` → 431 or stream reset with H3_EXCESSIVE_LOAD |
+| Request body (`Config.max_request_body_size`) | 64 KiB | `BodyTooLarge` → 413 or stream reset with H3_EXCESSIVE_LOAD |
+| Encoded trailers, unknown payloads and frame headers other than the initial HEADERS (`Config.max_request_skipped_size`) | 16 KiB per request | `SkippedFramesTooLarge` → connection close with H3_EXCESSIVE_LOAD |
+| Decoded header or trailer section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge` → 431 or stream reset with H3_EXCESSIVE_LOAD |
+| Response / PUSH_PROMISE field section vs the peer's `max_field_section_size` | peer's setting | `PeerFieldSectionTooLarge`; `requestErrorCode` maps response failures to H3_INTERNAL_ERROR |
 | QPACK encoder-stream name/value string vs table capacity (RFC 9204 §4.3) | table capacity | `StringTooLarge`; the library does not map it, so the caller closes the connection with QPACK_ENCODER_STREAM_ERROR (0x0201) |
 
 Notes:

@@ -114,6 +114,26 @@ setting identifiers are ignored. The checks assume the peer is a
 client; direction checks for a client-side connection (for example, rejecting
 MAX_PUSH_ID from a server) come with client mode.
 
+Call `Connection.processRequest` after FIN. Use
+`connection.requestErrorCode(err)` for its errors and
+`connection.controlErrorCode(err)` for errors from
+`Connection.processControlBytes`. On the control stream `InvalidFrame`
+identifies a malformed frame payload and maps to H3_FRAME_ERROR. On a
+request stream it identifies malformed message semantics and maps to
+H3_MESSAGE_ERROR.
+
+| Request-stream condition | Zig error | Wire code and scope |
+|---|---|---|
+| Invalid, repeated or mismatched Content-Length, or a pseudo-header or Content-Length in trailers | `InvalidFrame` | H3_MESSAGE_ERROR, stream |
+| QPACK decoding failure in either field section | `InvalidHeaders` | QPACK_DECOMPRESSION_FAILED, connection |
+| Disallowed frame type or frame order | `UnexpectedFrame` | H3_FRAME_UNEXPECTED, connection |
+| A frame cut off at FIN | `Incomplete` | H3_FRAME_ERROR, connection. The transport distinguishes a cut-off frame from missing HEADERS. |
+| Stream ends without HEADERS | `Incomplete` | H3_REQUEST_INCOMPLETE, stream |
+| Encoded initial HEADERS, decoded field count or size, or Huffman scratch exceeds a limit | `HeaderBlockTooLarge`, `TooManyHeaders`, `HeaderSectionTooLarge` | H3_EXCESSIVE_LOAD, stream. The caller can send 431. |
+| Total DATA exceeds the body limit | `BodyTooLarge` | H3_EXCESSIVE_LOAD, stream. The caller can send 413. |
+| Trailers, unknown frame payloads and frame headers exceed the skip budget | `SkippedFramesTooLarge` | H3_EXCESSIVE_LOAD, connection |
+| Local response exceeds output capacity or peer field section limit | `BufferTooSmall`, `PeerFieldSectionTooLarge` | H3_INTERNAL_ERROR, stream |
+
 ### Server Layer
 
 The server layer is protocol-agnostic. Handlers have no knowledge of QUIC

@@ -49,7 +49,7 @@ pub const Config = struct {
     /// Maximum number of decoded header fields per request, pseudo-header
     /// fields included. At most `max_header_fields_limit`.
     max_header_fields: usize = 64,
-    /// Scratch buffer size for QPACK Huffman-decoded strings (per request).
+    /// Scratch buffer size for QPACK Huffman-decoded strings (per field section).
     max_header_string_buf: usize = 4096,
     /// Largest encoded QPACK header block, the payload of the request's first
     /// HEADERS frame, that `processRequest` accepts. A larger one fails with
@@ -109,8 +109,7 @@ pub const Error = error{
     HeaderSectionTooLarge,
     /// A response or PUSH_PROMISE header section would exceed the peer's
     /// SETTINGS_MAX_FIELD_SECTION_SIZE, so it is not sent (RFC 9114 §4.2.2).
-    /// The caller chooses what to do, e.g. reset the stream with
-    /// H3_MESSAGE_ERROR.
+    /// For a response, requestErrorCode maps this to H3_INTERNAL_ERROR.
     PeerFieldSectionTooLarge,
     /// Output buffer is too small.
     BufferTooSmall,
@@ -209,16 +208,19 @@ pub fn controlErrorCode(err: ControlError) H3Error {
     };
 }
 
-/// Returns the HTTP/3 or QPACK code for an error from `processRequest`.
-/// InvalidHeaders and UnexpectedFrame are connection errors. InvalidFrame
-/// identifies a malformed message and is a stream error. For local size
-/// limits, an HTTP error response (431 for fields, 413 for content) may be
-/// preferable to using the returned code. Incomplete permits a retry while
-/// bytes are still arriving. At FIN, use H3_FRAME_ERROR if the transport
-/// knows a frame was truncated (RFC 9114 §7.1).
+/// Maps an error from `processRequest` after FIN. InvalidFrame is a stream
+/// error (H3_MESSAGE_ERROR). InvalidHeaders (QPACK_DECOMPRESSION_FAILED) and
+/// UnexpectedFrame (H3_FRAME_UNEXPECTED) are connection errors. For header
+/// and body limits, use an HTTP 431 or 413 response or a stream reset with
+/// H3_EXCESSIVE_LOAD. The skipped-frame budget can warrant a connection
+/// close with H3_EXCESSIVE_LOAD. Incomplete maps to H3_REQUEST_INCOMPLETE
+/// when HEADERS is missing. If a frame was cut off at FIN, close the
+/// connection with H3_FRAME_ERROR (RFC 9114 §7.1).
+/// QPACK codes have no tag name. Log the integer value or use
+/// `std.enums.tagName`, which returns null for these codes.
 pub fn requestErrorCode(err: Error) H3Error {
     return switch (err) {
-        error.InvalidFrame, error.PeerFieldSectionTooLarge => .message_error,
+        error.InvalidFrame => .message_error,
         error.InvalidHeaders => H3Error.qpack_decompression_failed,
         error.UnexpectedFrame => .frame_unexpected,
         error.Incomplete => .request_incomplete,
@@ -229,6 +231,7 @@ pub fn requestErrorCode(err: Error) H3Error {
         error.BodyTooLarge,
         error.SkippedFramesTooLarge,
         => .excessive_load,
+        error.PeerFieldSectionTooLarge, error.BufferTooSmall => .internal_error,
         else => .internal_error,
     };
 }
@@ -541,7 +544,8 @@ pub fn Connection(comptime cfg: Config) type {
 
         // ---- Request stream processing --------------------------------------
 
-        /// Process a complete request stream buffer.
+        /// Dispatch a buffered request once the peer's sending direction has
+        /// ended with FIN. The DATA length is final only then.
         ///
         /// in_buf: raw bytes of the request stream — RFC 9114 §4.1: a HEADERS
         ///         frame, zero or more DATA frames, and an optional trailing
@@ -551,8 +555,9 @@ pub fn Connection(comptime cfg: Config) type {
         ///         fields are decoded and discarded.
         ///
         /// Errors, all returned before the handler runs:
-        ///   Incomplete     in_buf ends partway through a frame, or holds no
-        ///                  HEADERS frame yet.
+        ///   Incomplete     missing HEADERS (stream error H3_REQUEST_INCOMPLETE)
+        ///                  or a frame cut off at FIN (connection error
+        ///                  H3_FRAME_ERROR).
         ///   UnexpectedFrame  a frame not allowed on a request stream
         ///                  (CANCEL_PUSH, SETTINGS, PUSH_PROMISE, GOAWAY,
         ///                  MAX_PUSH_ID, or an HTTP/2 type 0x02/0x06/0x08/0x09),
@@ -567,9 +572,14 @@ pub fn Connection(comptime cfg: Config) type {
         ///                  headers add up to more than
         ///                  Config.max_request_skipped_size.
         ///   InvalidHeaders  QPACK could not decompress a field section.
+        ///                   Connection error QPACK_DECOMPRESSION_FAILED.
         ///   InvalidFrame  invalid, repeated, or mismatched Content-Length,
         ///                 or a pseudo-header or Content-Length in trailers.
+        ///                 Stream error H3_MESSAGE_ERROR.
         ///   TooManyHeaders / HeaderSectionTooLarge  decoded field limits.
+        /// Field and body limits apply to the request stream. Use 431 or 413
+        /// or reset with H3_EXCESSIVE_LOAD. The skipped-frame budget can
+        /// warrant closing the connection with H3_EXCESSIVE_LOAD.
         /// Frame types and all three size limits are checked from each frame
         /// header, before its payload has to be present, so a peer cannot
         /// keep the caller buffering with a huge declared length on any frame.
@@ -594,10 +604,12 @@ pub fn Connection(comptime cfg: Config) type {
             // -- 2. Decode trailers first so the initial fields can reuse
             //       the same scratch and stay live through the handler.
             if (msg.trailers) |block| {
-                for (try self.decodeRequestFields(block)) |f| {
-                    if (std.mem.startsWith(u8, f.name, ":") or std.ascii.eqlIgnoreCase(f.name, "content-length"))
-                        return error.InvalidFrame;
-                }
+                self.validateRequestTrailers(block) catch |err| {
+                    // An undecodable initial block takes precedence over a
+                    // trailer error. The success path decodes each block once.
+                    _ = try self.decodeRequestFields(msg.headers);
+                    return err;
+                };
             }
             const fields = try self.decodeRequestFields(msg.headers);
 
@@ -609,7 +621,7 @@ pub fn Connection(comptime cfg: Config) type {
                 .headers = .{},
                 .body = "",
             };
-            var seen_content_length = false;
+            var content_length: ?u64 = null;
             for (fields) |f| {
                 if (std.mem.eql(u8, f.name, ":method")) {
                     req.method = f.value;
@@ -624,13 +636,11 @@ pub fn Connection(comptime cfg: Config) type {
                     if (std.ascii.eqlIgnoreCase(f.name, "content-length")) {
                         // RFC 9110 §8.6 permits rejecting duplicate values,
                         // including identical values combined into one line.
-                        if (seen_content_length or f.value.len == 0) return error.InvalidFrame;
+                        if (content_length != null or f.value.len == 0) return error.InvalidFrame;
                         for (f.value) |c| {
                             if (!std.ascii.isDigit(c)) return error.InvalidFrame;
                         }
-                        const length = std.fmt.parseInt(u64, f.value, 10) catch return error.InvalidFrame;
-                        if (length != msg.body.len) return error.InvalidFrame;
-                        seen_content_length = true;
+                        content_length = std.fmt.parseInt(u64, f.value, 10) catch return error.InvalidFrame;
                     }
                     req.headers.add(f.name, f.value) catch return error.TooManyHeaders;
                 }
@@ -638,6 +648,11 @@ pub fn Connection(comptime cfg: Config) type {
             }
 
             // -- 4. Request body: every DATA payload, joined in order ---------
+            // CONNECT DATA carries tunnel bytes rather than content (§4.4).
+            if (content_length) |length| {
+                if (length != msg.body.len and !std.mem.eql(u8, req.method, "CONNECT"))
+                    return error.InvalidFrame;
+            }
             req.body = msg.body;
 
             // -- 5. Dispatch to handler ---------------------------------------
@@ -714,6 +729,13 @@ pub fn Connection(comptime cfg: Config) type {
             if (fieldSectionSize(fields) > self.local_settings.max_field_section_size)
                 return error.HeaderSectionTooLarge;
             return fields;
+        }
+
+        fn validateRequestTrailers(self: *Self, block: []const u8) Error!void {
+            for (try self.decodeRequestFields(block)) |f| {
+                if (std.mem.startsWith(u8, f.name, ":") or std.ascii.eqlIgnoreCase(f.name, "content-length"))
+                    return error.InvalidFrame;
+            }
         }
 
         /// Where the parts of a request stream are, as found by
@@ -2138,11 +2160,27 @@ test "Connection.processRequest: trailers with no body (#6)" {
 }
 
 test "request validation #38: trailers are decoded and checked before dispatch" {
+    const Capture = struct {
+        const method = "REPORTREPORTREPORT";
+        const path = "/aaaaaaaaaaaaaaaa";
+        const accept = "text/aaaaaaaaaaaaaaaa";
+        var intact: bool = false;
+
+        fn handle(req: *const Request, res: *Response) void {
+            intact = std.mem.eql(u8, method, req.method) and
+                std.mem.eql(u8, path, req.path) and
+                std.mem.eql(u8, accept, req.headers.get("accept") orelse "");
+            BodyCapture.h(req, res);
+        }
+    };
     var conn: DefaultConn = .{};
     var in_buf: [512]u8 = undefined;
     var out_buf: [512]u8 = undefined;
     var w: FrameWriter = .{ .buf = &in_buf };
-    try w.addRequestHeaders("POST", "/upload");
+    var fields = requestFields() ++ [_]QpackField{.{ .name = "accept", .value = Capture.accept }};
+    fields[0].value = Capture.method;
+    fields[1].value = Capture.path;
+    try w.addFields(&fields);
     try w.add(frame.FrameType.data, "body");
     const before_trailers = w.pos;
 
@@ -2152,7 +2190,7 @@ test "request validation #38: trailers are decoded and checked before dispatch" 
     try std.testing.expectError(error.InvalidHeaders, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
     try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
 
-    for ([_][]const u8{ ":path", "content-length" }) |name| {
+    for ([_][]const u8{ ":path", "content-length", "Content-Length" }) |name| {
         w.pos = before_trailers;
         try w.addTrailers(name, "4");
         try std.testing.expectError(error.InvalidFrame, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
@@ -2160,25 +2198,41 @@ test "request validation #38: trailers are decoded and checked before dispatch" 
     }
 
     w.pos = before_trailers;
-    try w.addTrailers("x-checksum", "abc123");
-    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    // A Huffman-decoded trailer long enough to overwrite the initial fields
+    // if it is decoded last into the same string scratch.
+    const checksum: [128]u8 = @splat('z');
+    try w.addTrailers("x-checksum", &checksum);
+    Capture.intact = false;
+    _ = try conn.processRequest(w.bytes(), &out_buf, Capture.handle);
     try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
     try std.testing.expectEqualStrings("body", BodyCapture.seen());
+    try std.testing.expect(Capture.intact);
+
+    w.pos = 0;
+    try w.add(frame.FrameType.headers, &.{0x00});
+    try w.addTrailers(":path", "/upload");
+    BodyCapture.reset();
+    try std.testing.expectError(error.InvalidHeaders, conn.processRequest(w.bytes(), &out_buf, BodyCapture.h));
+    try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
 }
 
 test "request validation #38: Content-Length describes the whole request body" {
     const cases = [_]struct {
         method: []const u8 = "POST",
         body: []const u8 = "abcdef",
+        name: []const u8 = "content-length",
         value: []const u8,
         duplicate: ?[]const u8 = null,
+        duplicate_name: []const u8 = "content-length",
         valid: bool = false,
     }{
         .{ .value = "6", .valid = true },
         .{ .value = "006", .valid = true },
         .{ .value = "3" },
         .{ .value = "7" },
+        .{ .name = "Content-Length", .value = "7" },
         .{ .value = "6", .duplicate = "6" },
+        .{ .value = "6", .duplicate = "6", .duplicate_name = "Content-Length" },
         .{ .value = "6", .duplicate = "7" },
         .{ .value = "6, 6" },
         .{ .value = "6, 7" },
@@ -2199,10 +2253,10 @@ test "request validation #38: Content-Length describes the whole request body" {
         var fields: [6]QpackField = undefined;
         fields[0..4].* = requestFields();
         fields[0].value = c.method;
-        fields[4] = .{ .name = "content-length", .value = c.value };
+        fields[4] = .{ .name = c.name, .value = c.value };
         var field_count: usize = 5;
         if (c.duplicate) |value| {
-            fields[5] = .{ .name = "content-length", .value = value };
+            fields[5] = .{ .name = c.duplicate_name, .value = value };
             field_count += 1;
         }
         try w.addFields(fields[0..field_count]);
@@ -2222,6 +2276,23 @@ test "request validation #38: Content-Length describes the whole request body" {
             try std.testing.expectEqual(@as(usize, 0), BodyCapture.calls);
         }
     }
+}
+
+test "request validation #38: CONNECT tunnel bytes are excluded from Content-Length" {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var out_buf: [512]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addFields(&.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "host:443" },
+        .{ .name = "content-length", .value = "0" },
+    });
+    try w.add(frame.FrameType.data, "tunnel bytes");
+    BodyCapture.reset();
+    _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
+    try std.testing.expectEqual(@as(usize, 1), BodyCapture.calls);
+    try std.testing.expectEqualStrings("tunnel bytes", BodyCapture.seen());
 }
 
 test "request validation #38: Huffman scratch exhaustion maps to TooManyHeaders" {
@@ -2258,13 +2329,14 @@ test "request validation #38: requestErrorCode maps request failures to wire cod
         .{ .err = error.HeaderBlockTooLarge, .code = 0x0107 },
         .{ .err = error.BodyTooLarge, .code = 0x0107 },
         .{ .err = error.SkippedFramesTooLarge, .code = 0x0107 },
-        .{ .err = error.PeerFieldSectionTooLarge, .code = 0x010e },
+        .{ .err = error.PeerFieldSectionTooLarge, .code = 0x0102 },
         .{ .err = error.BufferTooSmall, .code = 0x0102 },
         .{ .err = error.RequestRejected, .code = 0x010b },
     };
     for (cases) |c| try std.testing.expectEqual(c.code, @backingInt(requestErrorCode(c.err)));
     try std.testing.expectEqual(@as(u64, 0x0201), @backingInt(H3Error.qpack_encoder_stream_error));
     try std.testing.expectEqual(@as(u64, 0x0202), @backingInt(H3Error.qpack_decoder_stream_error));
+    try std.testing.expectEqual(null, std.enums.tagName(H3Error, H3Error.qpack_decompression_failed));
 }
 
 test "Connection.processRequest: DATA or HEADERS after trailers is FRAME_UNEXPECTED (#6)" {
