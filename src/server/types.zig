@@ -46,6 +46,10 @@ pub const Request = struct {
     query: []const u8,
     headers: Headers,
     body: []const u8,
+    /// The target URI scheme. Absent for ordinary CONNECT.
+    scheme: ?[]const u8 = null,
+    /// The request authority, taken from Host for HTTP(S) when :authority is absent.
+    authority: ?[]const u8 = null,
 
     /// The response priority requested by the client (RFC 9218).
     /// A malformed dictionary uses both defaults. Missing or unsupported

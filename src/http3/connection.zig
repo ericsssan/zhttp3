@@ -235,6 +235,101 @@ pub fn requestErrorCode(err: Error) H3Error {
     };
 }
 
+fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
+    const Pseudo = enum { method, path, scheme, authority };
+    var method: ?[]const u8 = null;
+    var path: ?[]const u8 = null;
+    var req: Request = .{ .method = "", .path = "", .query = "", .headers = .{}, .body = body };
+    var content_length: ?u64 = null;
+
+    for (fields) |field| {
+        try validateRequestFieldValue(field.value);
+        if (std.mem.startsWith(u8, field.name, ":")) {
+            if (req.headers.len != 0) return error.InvalidFrame;
+            const pseudo = std.meta.stringToEnum(Pseudo, field.name[1..]) orelse return error.InvalidFrame;
+            const slot = switch (pseudo) {
+                .method => &method,
+                .path => &path,
+                .scheme => &req.scheme,
+                .authority => &req.authority,
+            };
+            if (slot.* != null) return error.InvalidFrame;
+            slot.* = field.value;
+        } else {
+            try validateRegularRequestField(field, .headers);
+            if (std.mem.eql(u8, field.name, "content-length")) {
+                // RFC 9110 §8.6 allows rejecting duplicate values, even if identical.
+                if (content_length != null or field.value.len == 0) return error.InvalidFrame;
+                for (field.value) |c| {
+                    if (!std.ascii.isDigit(c)) return error.InvalidFrame;
+                }
+                content_length = std.fmt.parseInt(u64, field.value, 10) catch return error.InvalidFrame;
+            }
+            try req.headers.add(field.name, field.value);
+        }
+    }
+
+    req.method = method orelse return error.InvalidFrame;
+    if (std.mem.eql(u8, req.method, "CONNECT")) {
+        const authority = req.authority orelse return error.InvalidFrame;
+        if (req.scheme != null or path != null or authority.len == 0) return error.InvalidFrame;
+        // CONNECT DATA carries tunnel bytes rather than content (RFC 9114 §4.4).
+        return req;
+    }
+
+    const scheme = req.scheme orelse return error.InvalidFrame;
+    const target = path orelse return error.InvalidFrame;
+    if (target.len == 0) return error.InvalidFrame;
+
+    if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https")) {
+        for (req.headers.items()) |field| {
+            if (!std.mem.eql(u8, field.name, "host")) continue;
+            if (req.authority) |authority| {
+                if (!std.mem.eql(u8, authority, field.value)) return error.InvalidFrame;
+            } else {
+                req.authority = field.value;
+            }
+        }
+        const authority = req.authority orelse return error.InvalidFrame;
+        if (authority.len == 0) return error.InvalidFrame;
+    }
+
+    if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+        req.path = target[0..q];
+        req.query = target[q + 1 ..];
+    } else {
+        req.path = target;
+    }
+    if (content_length) |length| {
+        if (length != body.len) return error.InvalidFrame;
+    }
+    return req;
+}
+
+fn validateRequestFieldValue(value: []const u8) Error!void {
+    if (std.mem.trim(u8, value, " \t").len != value.len or
+        std.mem.indexOfAny(u8, value, "\x00\r\n") != null)
+        return error.InvalidFrame;
+}
+
+fn validateRegularRequestField(field: QpackField, section: enum { headers, trailers }) Error!void {
+    if (field.name.len == 0) return error.InvalidFrame;
+    for (field.name) |c| {
+        switch (c) {
+            'a'...'z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
+            else => return error.InvalidFrame,
+        }
+    }
+
+    const forbidden = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
+    for (forbidden) |name| {
+        if (std.mem.eql(u8, field.name, name)) return error.InvalidFrame;
+    }
+    if (std.mem.eql(u8, field.name, "te") and
+        (section == .trailers or !std.mem.eql(u8, field.value, "trailers")))
+        return error.InvalidFrame;
+}
+
 /// End offset of a frame payload that starts at `payload_start` in a buffer of
 /// `buf_len` bytes, or null if the payload extends past the end of the buffer.
 ///
@@ -578,8 +673,7 @@ pub fn Connection(comptime cfg: Config) type {
         ///                  Config.max_request_skipped_size.
         ///   InvalidHeaders  QPACK could not decompress a field section.
         ///                   Connection error QPACK_DECOMPRESSION_FAILED.
-        ///   InvalidFrame  invalid, repeated, or mismatched Content-Length,
-        ///                 or a pseudo-header or Content-Length in trailers.
+        ///   InvalidFrame  malformed request headers, trailers or Content-Length.
         ///                 Stream error H3_MESSAGE_ERROR.
         ///   TooManyHeaders / HeaderSectionTooLarge  decoded field limits.
         /// Field and body limits apply to the request stream. Use 431 or 413
@@ -612,53 +706,14 @@ pub fn Connection(comptime cfg: Config) type {
                 self.validateRequestTrailers(block) catch |err| {
                     // Errors decoding the initial headers or checking their
                     // field limits take precedence over the trailer error.
-                    _ = try self.decodeRequestFields(msg.headers);
+                    _ = try self.decodeRequestHeaders(msg.headers);
                     return err;
                 };
             }
-            const fields = try self.decodeRequestFields(msg.headers);
+            const fields = try self.decodeRequestHeaders(msg.headers);
 
-            // -- 3. Build Request from decoded pseudo-headers + regular headers
-            var req: Request = .{
-                .method = "",
-                .path = "",
-                .query = "",
-                .headers = .{},
-                .body = "",
-            };
-            var content_length: ?u64 = null;
-            for (fields) |f| {
-                if (std.mem.eql(u8, f.name, ":method")) {
-                    req.method = f.value;
-                } else if (std.mem.eql(u8, f.name, ":path")) {
-                    if (std.mem.indexOfScalar(u8, f.value, '?')) |q| {
-                        req.path = f.value[0..q];
-                        req.query = f.value[q + 1 ..];
-                    } else {
-                        req.path = f.value;
-                    }
-                } else if (!std.mem.startsWith(u8, f.name, ":")) {
-                    if (std.ascii.eqlIgnoreCase(f.name, "content-length")) {
-                        // RFC 9110 §8.6 permits rejecting duplicate values,
-                        // including identical values combined into one line.
-                        if (content_length != null or f.value.len == 0) return error.InvalidFrame;
-                        for (f.value) |c| {
-                            if (!std.ascii.isDigit(c)) return error.InvalidFrame;
-                        }
-                        content_length = std.fmt.parseInt(u64, f.value, 10) catch return error.InvalidFrame;
-                    }
-                    req.headers.add(f.name, f.value) catch return error.TooManyHeaders;
-                }
-                // :scheme, :authority — consumed by HTTP/3 framing, not passed to handler
-            }
-
-            // -- 4. Request body: every DATA payload, joined in order ---------
-            // CONNECT DATA carries tunnel bytes rather than content (§4.4).
-            if (content_length) |length| {
-                if (length != msg.body.len and !std.mem.eql(u8, req.method, "CONNECT"))
-                    return error.InvalidFrame;
-            }
-            req.body = msg.body;
+            // -- 3–4. Validate fields and attach the request body -----------
+            const req = try buildRequest(fields, msg.body);
 
             // -- 5. Dispatch to handler ---------------------------------------
             var res: Response = .{};
@@ -736,10 +791,23 @@ pub fn Connection(comptime cfg: Config) type {
             return fields;
         }
 
+        fn decodeRequestHeaders(self: *Self, block: []const u8) Error![]const QpackField {
+            const fields = try self.decodeRequestFields(block);
+            if (fields.len > server_types.MAX_HEADERS) {
+                var regular_count: usize = 0;
+                for (fields) |field| {
+                    if (!std.mem.startsWith(u8, field.name, ":")) regular_count += 1;
+                }
+                if (regular_count > server_types.MAX_HEADERS) return error.TooManyHeaders;
+            }
+            return fields;
+        }
+
         fn validateRequestTrailers(self: *Self, block: []const u8) Error!void {
             for (try self.decodeRequestFields(block)) |f| {
-                if (std.mem.startsWith(u8, f.name, ":") or std.ascii.eqlIgnoreCase(f.name, "content-length"))
-                    return error.InvalidFrame;
+                try validateRequestFieldValue(f.value);
+                try validateRegularRequestField(f, .trailers);
+                if (std.mem.eql(u8, f.name, "content-length")) return error.InvalidFrame;
             }
         }
 
@@ -1790,16 +1858,14 @@ test "Connection.allocatePushId: no push IDs at or above the client's GOAWAY (§
 
 // ---- Regression tests: request header overflow (#4) -----------------------
 
-/// Build a request stream (HEADERS frame only) with :method, :path and
+/// Build a request stream (HEADERS frame only) with the request pseudo-headers and
 /// `n_regular` regular header fields named "x-h<i>".
 fn buildRequestWithHeaders(n_regular: usize, buf: []u8) !usize {
     var names: [server_types.MAX_HEADERS + 8][8]u8 = undefined;
     var fields_buf: [server_types.MAX_HEADERS + 8]QpackField = undefined;
-    var fc: usize = 0;
-    fields_buf[fc] = .{ .name = ":method", .value = "GET" };
-    fc += 1;
-    fields_buf[fc] = .{ .name = ":path", .value = "/" };
-    fc += 1;
+    const pseudo = requestFields();
+    fields_buf[0..pseudo.len].* = pseudo;
+    var fc: usize = pseudo.len;
     for (0..n_regular) |i| {
         const name = try std.fmt.bufPrint(&names[i], "x-h{d}", .{i});
         fields_buf[fc] = .{ .name = name, .value = "v" };
@@ -1825,8 +1891,8 @@ const HeaderCountHandler = struct {
 };
 
 test "Connection.processRequest: 65 regular request headers returns TooManyHeaders (#4)" {
-    // Raise max_header_fields so the QPACK decoder accepts all 67 fields and
-    // the overflow is caught when building Request.headers.
+    // Raise max_header_fields so the request's regular field limit is reached
+    // after QPACK decoding.
     var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
     var in_buf: [2048]u8 = undefined;
     const in_len = try buildRequestWithHeaders(server_types.MAX_HEADERS + 1, &in_buf);
@@ -1871,11 +1937,11 @@ test "Connection.processRequest: 65 request headers with default config returns 
 // ---- Regression tests: QPACK and header-limit cleanups (#31) --------------
 
 test "Connection.processRequest: one field over max_header_fields returns TooManyHeaders (#31)" {
-    // 2 pseudo-headers + 63 regular = 65 field lines, one more than the
+    // 4 pseudo-headers + 61 regular = 65 field lines, one more than the
     // default max_header_fields. This used to surface as InvalidHeaders.
     var conn: DefaultConn = .{};
     var in_buf: [2048]u8 = undefined;
-    const in_len = try buildRequestWithHeaders(63, &in_buf);
+    const in_len = try buildRequestWithHeaders(61, &in_buf);
     var out_buf: [512]u8 = undefined;
 
     HeaderCountHandler.calls = 0;
@@ -1886,9 +1952,9 @@ test "Connection.processRequest: one field over max_header_fields returns TooMan
     try std.testing.expectEqual(@as(usize, 0), HeaderCountHandler.calls);
 
     // 64 field lines fit.
-    const ok_len = try buildRequestWithHeaders(62, &in_buf);
+    const ok_len = try buildRequestWithHeaders(60, &in_buf);
     _ = try conn.processRequest(in_buf[0..ok_len], &out_buf, HeaderCountHandler.h);
-    try std.testing.expectEqual(@as(usize, 62), HeaderCountHandler.header_count);
+    try std.testing.expectEqual(@as(usize, 60), HeaderCountHandler.header_count);
 }
 
 test "Connection.processRequest: malformed header block still returns InvalidHeaders (#31)" {
@@ -2706,6 +2772,199 @@ fn requestFields() [4]QpackField {
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":authority", .value = "host" },
     };
+}
+
+test "request validation #12: requires scheme before dispatch" {
+    const fields = requestFields();
+    try expectRequestFields(&(fields[0..2].* ++ fields[3..4].*), null, false);
+    try expectRequestFields(&fields, null, true);
+}
+
+fn expectRequestFields(headers: []const QpackField, trailers: ?[]const QpackField, valid: bool) !void {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addFields(headers);
+    if (trailers) |fields| try w.addFields(fields);
+    FieldSectionHandler.calls = 0;
+    const result = conn.processRequest(w.bytes(), &out_buf, countingOkHandler);
+    if (valid) {
+        _ = try result;
+        return std.testing.expectEqual(@as(usize, 1), FieldSectionHandler.calls);
+    }
+    try std.testing.expectEqual(@as(usize, 0), FieldSectionHandler.calls);
+    try expectRequestError(error.InvalidFrame, .message_error, result);
+}
+
+fn expectRequestError(expected: Error, code: H3Error, result: Error!usize) !void {
+    try std.testing.expectError(expected, result);
+    if (result) |_| unreachable else |err| {
+        try std.testing.expectEqual(code, requestErrorCode(err));
+    }
+}
+
+test "request validation #12: requires method and nonempty path" {
+    const fields = requestFields();
+    try expectRequestFields(fields[1..], null, false);
+    try expectRequestFields(&(fields[0..1].* ++ fields[2..].*), null, false);
+    var empty_path = fields;
+    empty_path[1].value = "";
+    try expectRequestFields(&empty_path, null, false);
+    try expectRequestFields(&fields, null, true);
+}
+
+test "request validation #12: rejects repeated, unknown, response and late pseudo-headers" {
+    const fields = requestFields();
+    for (fields) |field| {
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+    }
+    for ([_][]const u8{ ":unknown", ":status", ":protocol" }) |name| {
+        try expectRequestFields(&(fields ++ [1]QpackField{.{ .name = name, .value = "value" }}), null, false);
+    }
+    const regular = [_]QpackField{.{ .name = "x-test", .value = "value" }};
+    try expectRequestFields(&(fields[0..3].* ++ regular ++ fields[3..].*), null, false);
+    try expectRequestFields(&(fields ++ regular), null, true);
+}
+
+test "request validation #12: CONNECT requires authority and omits scheme and path" {
+    const fields = [_]QpackField{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "host:443" },
+    };
+    try expectRequestFields(fields[0..1], null, false);
+    try expectRequestFields(&(fields[0..1].* ++ [1]QpackField{.{ .name = ":authority", .value = "" }}), null, false);
+    for ([_]QpackField{
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+    }) |field| {
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+    }
+    try expectRequestFields(&fields, null, true);
+}
+
+test "request validation #12: http and https require matching nonempty authority or Host" {
+    for ([_][]const u8{ "http", "https" }) |scheme| {
+        var fields = requestFields();
+        fields[2].value = scheme;
+        const host = [_]QpackField{.{ .name = "host", .value = "host" }};
+        const other_host = [_]QpackField{.{ .name = "host", .value = "other" }};
+        const empty_host = [_]QpackField{.{ .name = "host", .value = "" }};
+        try expectRequestFields(fields[0..3], null, false);
+        try expectRequestFields(&(fields ++ other_host), null, false);
+        try expectRequestFields(&(fields ++ empty_host), null, false);
+        try expectRequestFields(&(fields[0..3].* ++ empty_host), null, false);
+        try expectRequestFields(&(fields[0..3].* ++ host), null, true);
+        try expectRequestFields(&(fields ++ host), null, true);
+        try expectRequestFields(&fields, null, true);
+        fields[3].value = "";
+        try expectRequestFields(&(fields ++ host), null, false);
+        try expectRequestFields(&fields, null, false);
+    }
+    var other_scheme = requestFields();
+    other_scheme[2].value = "urn";
+    try expectRequestFields(other_scheme[0..3], null, true);
+}
+
+test "request validation #12: field names and values in headers and trailers" {
+    const fields = requestFields();
+    for ([_]QpackField{
+        .{ .name = "X-Test", .value = "value" },
+        .{ .name = "x test", .value = "value" },
+        .{ .name = "", .value = "value" },
+        .{ .name = "x-test", .value = "a\x00b" },
+        .{ .name = "x-test", .value = "a\rb" },
+        .{ .name = "x-test", .value = "a\nb" },
+        .{ .name = "x-test", .value = " value" },
+        .{ .name = "x-test", .value = "value " },
+        .{ .name = "x-test", .value = "\tvalue" },
+        .{ .name = "x-test", .value = "value\t" },
+    }) |field| {
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+        try expectRequestFields(&fields, &.{field}, false);
+    }
+    var bad_pseudo = fields;
+    bad_pseudo[1].value = "/bad\nvalue";
+    try expectRequestFields(&bad_pseudo, null, false);
+    const valid = [_]QpackField{ .{ .name = "x_test~", .value = "a \tb\x80" }, .{ .name = "x-empty", .value = "" } };
+    try expectRequestFields(&(fields ++ valid), &valid, true);
+}
+
+test "request validation #12: connection fields and TE in headers and trailers" {
+    const fields = requestFields();
+    for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te" }) |name| {
+        const field: QpackField = .{ .name = name, .value = "gzip" };
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+        try expectRequestFields(&fields, &.{field}, false);
+    }
+    const te = [_]QpackField{.{ .name = "te", .value = "trailers" }};
+    try expectRequestFields(&(fields ++ te), null, true);
+    try expectRequestFields(&fields, &te, false);
+    try expectRequestFields(&(fields ++ [1]QpackField{.{ .name = "te", .value = "trailers, gzip" }}), null, false);
+}
+
+test "request validation #12: handler sees scheme and authority" {
+    const Capture = struct {
+        var scheme: ?[]const u8 = null;
+        var authority: ?[]const u8 = null;
+        fn handle(req: *const Request, _: *Response) void {
+            scheme = req.scheme;
+            authority = req.authority;
+        }
+    };
+    const fields = requestFields();
+    var conn: DefaultConn = .{};
+    var in_buf: [256]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addFields(&fields);
+    _ = try conn.processRequest(w.bytes(), &out_buf, Capture.handle);
+    try std.testing.expectEqualStrings("https", Capture.scheme.?);
+    try std.testing.expectEqualStrings("host", Capture.authority.?);
+
+    w.pos = 0;
+    try w.addFields(&(fields[0..3].* ++ [1]QpackField{.{ .name = "host", .value = "fallback" }}));
+    _ = try conn.processRequest(w.bytes(), &out_buf, Capture.handle);
+    try std.testing.expectEqualStrings("https", Capture.scheme.?);
+    try std.testing.expectEqualStrings("fallback", Capture.authority.?);
+
+    w.pos = 0;
+    try w.addFields(&.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "host:443" } });
+    _ = try conn.processRequest(w.bytes(), &out_buf, Capture.handle);
+    try std.testing.expectEqual(@as(?[]const u8, null), Capture.scheme);
+    try std.testing.expectEqualStrings("host:443", Capture.authority.?);
+}
+
+test "request validation #12: field limits precede malformed fields" {
+    const fields = requestFields();
+    const malformed = [_]QpackField{.{ .name = "connection", .value = "close" }};
+    var in_buf: [2048]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
+    var w: FrameWriter = .{ .buf = &in_buf };
+    conn.init(.{ .max_field_section_size = fieldSectionSize(&fields) });
+    try w.addFields(&(fields ++ malformed));
+    FieldSectionHandler.calls = 0;
+    try expectRequestError(error.HeaderSectionTooLarge, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+
+    w.pos = 0;
+    try w.addFields(&fields);
+    const large_trailers = malformed ++ [3]QpackField{
+        .{ .name = "x-checksum", .value = "abc123" },
+        .{ .name = "x-request-id", .value = "123456" },
+        .{ .name = "x-test", .value = "value" },
+    };
+    try w.addFields(&large_trailers);
+    try expectRequestError(error.HeaderSectionTooLarge, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+
+    w.pos = 0;
+    conn.init(.{});
+    var too_many: [server_types.MAX_HEADERS]QpackField = undefined;
+    @memset(&too_many, .{ .name = "age", .value = "0" });
+    try w.addFields(&(fields ++ malformed ++ too_many));
+    try w.addFields(&malformed);
+    try expectRequestError(error.TooManyHeaders, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+    try std.testing.expectEqual(@as(usize, 0), FieldSectionHandler.calls);
 }
 
 test "fieldSectionSize: name + value + 32 per field (RFC 9114 §4.2.2)" {

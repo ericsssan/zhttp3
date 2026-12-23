@@ -125,9 +125,16 @@ H3_MESSAGE_ERROR.
 If trailer validation fails, an error decoding the initial headers or
 checking their field limits takes precedence over the trailer error.
 
+Field-section limits are checked during decoding, before checking the fields
+in that section. The adapter validates request pseudo-headers, including
+authority and ordinary CONNECT, and applies lowercase token names, valid
+field values, and connection-specific field restrictions to headers and
+trailers. Then it dispatches a `Request` with the optional scheme and
+authority. See RFC 9114 §§4.2–4.4 and RFC 9110 §§5.1, 5.5.
+
 | Request-stream condition | Zig error | Wire code and scope |
 |---|---|---|
-| Invalid, repeated or mismatched Content-Length, or a pseudo-header or Content-Length in trailers | `InvalidFrame` | H3_MESSAGE_ERROR, stream |
+| Malformed request pseudo-headers or fields, including invalid trailers or invalid, repeated or mismatched Content-Length (RFC 9114 §4.1.2) | `InvalidFrame` | H3_MESSAGE_ERROR, stream |
 | QPACK decoding failure in either field section | `InvalidHeaders` | QPACK_DECOMPRESSION_FAILED, connection |
 | Disallowed frame type or frame order | `UnexpectedFrame` | H3_FRAME_UNEXPECTED, connection |
 | A frame cut off at FIN | `Incomplete` | H3_FRAME_ERROR, connection. The transport distinguishes a cut-off frame from missing HEADERS. |

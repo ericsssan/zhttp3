@@ -96,13 +96,22 @@ single decimal value matching the total DATA length. CONNECT tunnel bytes are
 excluded from the comparison. Omit Content-Length when forwarding a CONNECT
 request.
 
+Before dispatch, `processRequest` checks pseudo-header order and presence,
+including the ordinary CONNECT rules and agreement between `:authority` and
+Host for HTTP(S). It checks lowercase field names and field values in both
+headers and trailers, rejects connection-specific fields, and accepts
+`te: trailers` in initial headers (RFC 9114 §§4.2–4.4, RFC 9110 §§5.1, 5.5).
+`Request.scheme` and `Request.authority` are optional slices borrowed for the
+handler call. For HTTP(S), `authority` falls back to Host when `:authority`
+is absent. Ordinary CONNECT has no scheme.
+
 If trailer validation fails, an error decoding the initial headers or
 checking their field limits takes precedence. This includes `TooManyHeaders`
 and `HeaderSectionTooLarge`.
 
 Use `connection.requestErrorCode(err)` for request errors. `InvalidFrame`
-is a stream error (H3_MESSAGE_ERROR) for an invalid, repeated or mismatched
-Content-Length, or for a pseudo-header or Content-Length in trailers.
+is a stream error (H3_MESSAGE_ERROR) for a malformed request field section
+or invalid, repeated or mismatched Content-Length (RFC 9114 §4.1.2).
 `InvalidHeaders` (QPACK_DECOMPRESSION_FAILED) and `UnexpectedFrame`
 (H3_FRAME_UNEXPECTED) close the connection. The helper maps `Incomplete`
 to H3_REQUEST_INCOMPLETE. The same error covers missing HEADERS and a frame
