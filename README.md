@@ -97,10 +97,16 @@ excluded from the comparison. Omit Content-Length when forwarding a CONNECT
 request.
 
 Before dispatch, `processRequest` checks pseudo-header order, presence, and
-values, including the ordinary CONNECT rules. It rejects an empty `:path`
-or one containing space, tab, or `#` for every scheme. For `http` and
-`https` only, it compares `:authority` and Host byte for byte when both are
-present (RFC 9114 §§4.2–4.4).
+values. The method must be a token. A URI scheme starts with an ASCII letter
+and can then contain letters, digits, `+`, `-`, or `.`. For every scheme,
+`:path` must start with `/` or be exactly `*` for OPTIONS, and cannot
+contain space, tab, or `#`.
+
+For `http`, `https`, and ordinary CONNECT, the authority must contain a
+host and no userinfo. Across schemes, spaces, tabs, `/`, `?`, `#`, and
+backslashes are disallowed in the authority. For `http` and `https`,
+`:authority` and Host must match byte for byte when both are present
+(RFC 9114 §§4.2–4.4 and RFC 9110 §§4.2.1–4.2.2, 9.1).
 
 In headers and trailers, field names must be lowercase tokens. Field values
 cannot contain leading or trailing space or tab, or ASCII controls other

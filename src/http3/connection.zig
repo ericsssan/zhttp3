@@ -282,6 +282,12 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
     if (!isScheme(scheme)) return error.InvalidFrame;
     const target = path orelse return error.InvalidFrame;
     if (target.len == 0 or std.mem.indexOfAny(u8, target, " \t#") != null) return error.InvalidFrame;
+    // RFC 9114 §4.3.1: a path that starts with "/", or "*" for OPTIONS.
+    if (target[0] != '/' and !(std.mem.eql(u8, target, "*") and std.mem.eql(u8, req.method, "OPTIONS")))
+        return error.InvalidFrame;
+    if (req.authority) |authority| {
+        if (std.mem.indexOfAny(u8, authority, invalid_authority_chars) != null) return error.InvalidFrame;
+    }
 
     if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https")) {
         for (req.headers.items()) |field| {
@@ -293,12 +299,7 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
             }
         }
         const authority = req.authority orelse return error.InvalidFrame;
-        // RFC 9114 §4.3.1: an HTTP URI authority excludes userinfo.
-        if (!validAuthority(authority) or std.mem.indexOfScalar(u8, authority, '\\') != null)
-            return error.InvalidFrame;
-        // RFC 9114 §4.3.1: a path that starts with "/", or "*" for OPTIONS.
-        if (target[0] != '/' and !(std.mem.eql(u8, target, "*") and std.mem.eql(u8, req.method, "OPTIONS")))
-            return error.InvalidFrame;
+        if (!validAuthority(authority)) return error.InvalidFrame;
     }
 
     if (std.mem.indexOfScalar(u8, target, '?')) |q| {
@@ -313,8 +314,13 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
     return req;
 }
 
+const invalid_authority_chars = "/?# \t\\";
+
 fn validAuthority(value: []const u8) bool {
-    return value.len != 0 and std.mem.indexOfAny(u8, value, "@/?# \t") == null;
+    // HTTP(S) and CONNECT require a host and exclude userinfo.
+    // RFC 9110 §§4.2.1–4.2.2 and RFC 9114 §§4.3.1, 4.4.
+    return value.len != 0 and value[0] != ':' and
+        std.mem.indexOfAny(u8, value, invalid_authority_chars ++ "@") == null;
 }
 
 /// A method is a token (RFC 9110 §§5.6.2, 9.1).
@@ -2893,13 +2899,37 @@ test "request validation #12: path characters for HTTP and other schemes" {
     }
 }
 
-test "request validation #12: invalid characters in CONNECT authority" {
+test "request validation #12: path and authority syntax for other schemes" {
+    var fields = requestFields();
+    fields[2].value = "foo";
+    for ([_][]const u8{ "@other/", "admin", "?q", "*" }) |path| {
+        fields[1].value = path;
+        try expectRequestFields(&fields, null, false);
+    }
+    fields[0].value = "OPTIONS";
+    try expectRequestFields(&fields, null, true);
+
+    fields[0].value = "GET";
+    fields[1].value = "/admin?q";
+    try expectRequestFields(&fields, null, true);
+    try expectRequestFields(fields[0..3], null, true);
+    fields[2].value = "coap+tcp";
+    try expectRequestFields(&fields, null, true);
+    for ([_][]const u8{ "a b", "a\tb", "a/b", "a?b", "a#b", "a\\b" }) |authority| {
+        fields[3].value = authority;
+        try expectRequestFields(&fields, null, false);
+    }
+    fields[3].value = "user@host";
+    try expectRequestFields(&fields, null, true);
+}
+
+test "request validation #12: invalid CONNECT authority values" {
     var fields = [_]QpackField{
         .{ .name = ":method", .value = "CONNECT" },
         .{ .name = ":authority", .value = "[::1]:443" },
     };
     try expectRequestFields(&fields, null, true);
-    for ([_][]const u8{ "a b:443", "a\tb:443", "a/b:443", "a?b:443", "a#b:443", "user@host:443" }) |authority| {
+    for ([_][]const u8{ "a b:443", "a\tb:443", "a/b:443", "a?b:443", "a#b:443", "a\\b:443", "user@host:443", ":443", ":" }) |authority| {
         fields[1].value = authority;
         try expectRequestFields(&fields, null, false);
     }
@@ -2909,7 +2939,7 @@ test "request validation #12: Host fallback uses HTTP authority value rules" {
     for ([_][]const u8{ "http", "https" }) |scheme| {
         var fields = requestFields();
         fields[2].value = scheme;
-        for ([_][]const u8{ "a b", "a\tb", "a/b", "a?b", "a#b", "user@host", "a\\b", "" }) |value| {
+        for ([_][]const u8{ "a b", "a\tb", "a/b", "a?b", "a#b", "user@host", "a\\b", "", ":443", ":" }) |value| {
             fields[3] = .{ .name = ":authority", .value = value };
             try expectRequestFields(&fields, null, false);
             fields[3].name = "host";
