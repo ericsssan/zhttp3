@@ -20,7 +20,9 @@
 
 - Malformed request pseudo-headers and invalid fields in request headers or
   trailers return `InvalidFrame` before dispatch, mapped to H3_MESSAGE_ERROR
-  (RFC 9114 §§4.1.2, 4.2–4.4 and RFC 9110 §5.5). (#12)
+  (RFC 9114 §§4.1.2, 4.2–4.4 and RFC 9110 §5.5). Field values reject
+  leading and trailing space or tab and ASCII controls other than an interior
+  tab (RFC 9114 §10.3). (#12)
 - `Request` exposes optional `scheme` and `authority`. For HTTP(S) requests
   without `:authority`, `authority` comes from the Host field. (#12)
 

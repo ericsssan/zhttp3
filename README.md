@@ -96,11 +96,18 @@ single decimal value matching the total DATA length. CONNECT tunnel bytes are
 excluded from the comparison. Omit Content-Length when forwarding a CONNECT
 request.
 
-Before dispatch, `processRequest` checks pseudo-header order and presence,
-including the ordinary CONNECT rules and agreement between `:authority` and
-Host for HTTP(S). It checks lowercase field names and field values in both
-headers and trailers, rejects connection-specific fields, and accepts
-`te: trailers` in initial headers (RFC 9114 §§4.2–4.4, RFC 9110 §§5.1, 5.5).
+Before dispatch, `processRequest` checks pseudo-header order, presence, and
+values, including the ordinary CONNECT rules. It rejects an empty `:path`
+or one containing space, tab, or `#` for every scheme. For `http` and
+`https` only, it compares `:authority` and Host byte for byte when both are
+present (RFC 9114 §§4.2–4.4).
+
+In headers and trailers, field names must be lowercase tokens. Field values
+cannot contain leading or trailing space or tab, or ASCII controls other
+than an interior tab. Connection-specific fields are rejected, with
+`te: trailers` allowed in initial headers (RFC 9114 §§4.2, 10.3 and RFC
+9110 §§5.1, 5.5).
+
 `Request.scheme` and `Request.authority` are optional slices borrowed for the
 handler call. For HTTP(S), `authority` falls back to Host when `:authority`
 is absent. Ordinary CONNECT has no scheme.

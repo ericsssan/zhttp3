@@ -178,6 +178,8 @@ pub const Request = struct {
     query:   []const u8,
     headers: Headers,
     body:    []const u8,
+    scheme:  ?[]const u8 = null,
+    authority: ?[]const u8 = null,
 };
 
 pub const Response = struct {

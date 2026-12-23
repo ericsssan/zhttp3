@@ -270,16 +270,18 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
     }
 
     req.method = method orelse return error.InvalidFrame;
+    if (!isToken(req.method)) return error.InvalidFrame;
     if (std.mem.eql(u8, req.method, "CONNECT")) {
         const authority = req.authority orelse return error.InvalidFrame;
-        if (req.scheme != null or path != null or authority.len == 0) return error.InvalidFrame;
+        if (req.scheme != null or path != null or !validAuthority(authority)) return error.InvalidFrame;
         // CONNECT DATA carries tunnel bytes rather than content (RFC 9114 §4.4).
         return req;
     }
 
     const scheme = req.scheme orelse return error.InvalidFrame;
+    if (!isScheme(scheme)) return error.InvalidFrame;
     const target = path orelse return error.InvalidFrame;
-    if (target.len == 0) return error.InvalidFrame;
+    if (target.len == 0 or std.mem.indexOfAny(u8, target, " \t#") != null) return error.InvalidFrame;
 
     if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https")) {
         for (req.headers.items()) |field| {
@@ -291,7 +293,12 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
             }
         }
         const authority = req.authority orelse return error.InvalidFrame;
-        if (authority.len == 0) return error.InvalidFrame;
+        // RFC 9114 §4.3.1: an HTTP URI authority excludes userinfo.
+        if (!validAuthority(authority) or std.mem.indexOfScalar(u8, authority, '\\') != null)
+            return error.InvalidFrame;
+        // RFC 9114 §4.3.1: a path that starts with "/", or "*" for OPTIONS.
+        if (target[0] != '/' and !(std.mem.eql(u8, target, "*") and std.mem.eql(u8, req.method, "OPTIONS")))
+            return error.InvalidFrame;
     }
 
     if (std.mem.indexOfScalar(u8, target, '?')) |q| {
@@ -306,19 +313,46 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
     return req;
 }
 
+fn validAuthority(value: []const u8) bool {
+    return value.len != 0 and std.mem.indexOfAny(u8, value, "@/?# \t") == null;
+}
+
+/// A method is a token (RFC 9110 §§5.6.2, 9.1).
+fn isToken(value: []const u8) bool {
+    for (value) |c| {
+        if (!isTokenChar(c)) return false;
+    }
+    return value.len > 0;
+}
+
+fn isTokenChar(c: u8) bool {
+    return switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+/// RFC 3986 §3.1: a letter, then letters, digits, "+", "-" or ".".
+fn isScheme(value: []const u8) bool {
+    if (value.len == 0 or !std.ascii.isAlphabetic(value[0])) return false;
+    for (value[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "+-.", c) == null) return false;
+    }
+    return true;
+}
+
 fn validateRequestFieldValue(value: []const u8) Error!void {
-    if (std.mem.trim(u8, value, " \t").len != value.len or
-        std.mem.indexOfAny(u8, value, "\x00\r\n") != null)
-        return error.InvalidFrame;
+    if (std.mem.trim(u8, value, " \t").len != value.len) return error.InvalidFrame;
+    // RFC 9114 §10.3: only characters in RFC 9110's field-content are valid.
+    for (value) |c| {
+        if (c != '\t' and std.ascii.isControl(c)) return error.InvalidFrame;
+    }
 }
 
 fn validateRegularRequestField(field: QpackField, section: enum { headers, trailers }) Error!void {
     if (field.name.len == 0) return error.InvalidFrame;
     for (field.name) |c| {
-        switch (c) {
-            'a'...'z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
-            else => return error.InvalidFrame,
-        }
+        if (!isTokenChar(c) or std.ascii.isUpper(c)) return error.InvalidFrame;
     }
 
     const forbidden = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
@@ -1891,8 +1925,8 @@ const HeaderCountHandler = struct {
 };
 
 test "Connection.processRequest: 65 regular request headers returns TooManyHeaders (#4)" {
-    // Raise max_header_fields so the request's regular field limit is reached
-    // after QPACK decoding.
+    // The 4 pseudo-headers and 65 regular fields exceed the decoder's
+    // 68-field cap.
     var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
     var in_buf: [2048]u8 = undefined;
     const in_len = try buildRequestWithHeaders(server_types.MAX_HEADERS + 1, &in_buf);
@@ -2814,6 +2848,78 @@ test "request validation #12: requires method and nonempty path" {
     try expectRequestFields(&fields, null, true);
 }
 
+test "request validation #12: pseudo-header values" {
+    const Case = struct { index: usize, value: []const u8, valid: bool };
+    for ([_]Case{
+        .{ .index = 0, .value = "", .valid = false },
+        .{ .index = 0, .value = "GET /x", .valid = false },
+        .{ .index = 0, .value = "M-SEARCH", .valid = true },
+        .{ .index = 1, .value = "x", .valid = false },
+        .{ .index = 1, .value = "?q", .valid = false },
+        .{ .index = 1, .value = "*", .valid = false },
+        .{ .index = 1, .value = "/a|b?x=@", .valid = true },
+        .{ .index = 2, .value = "", .valid = false },
+        .{ .index = 2, .value = "https:", .valid = false },
+        .{ .index = 2, .value = "1http", .valid = false },
+        .{ .index = 2, .value = "HTTPS", .valid = true },
+        .{ .index = 2, .value = "coap+tcp", .valid = true },
+        .{ .index = 3, .value = "user@host", .valid = false },
+        .{ .index = 3, .value = "host/x", .valid = false },
+        .{ .index = 3, .value = "[::1]:443", .valid = true },
+    }) |case| {
+        var fields = requestFields();
+        fields[case.index].value = case.value;
+        try expectRequestFields(&fields, null, case.valid);
+    }
+    var options = requestFields();
+    options[0].value = "OPTIONS";
+    options[1].value = "*";
+    try expectRequestFields(&options, null, true);
+    var upper = requestFields();
+    upper[2].value = "HTTPS";
+    try expectRequestFields(upper[0..3], null, false);
+}
+
+test "request validation #12: path characters for HTTP and other schemes" {
+    for ([_][]const u8{ "https", "urn" }) |scheme| {
+        var fields = requestFields();
+        fields[2].value = scheme;
+        for ([_][]const u8{ "/a b", "/a\tb", "/a#b", "" }) |path| {
+            fields[1].value = path;
+            try expectRequestFields(&fields, null, false);
+        }
+        fields[1].value = "/a|\"é\"?x=@";
+        try expectRequestFields(&fields, null, true);
+    }
+}
+
+test "request validation #12: invalid characters in CONNECT authority" {
+    var fields = [_]QpackField{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "[::1]:443" },
+    };
+    try expectRequestFields(&fields, null, true);
+    for ([_][]const u8{ "a b:443", "a\tb:443", "a/b:443", "a?b:443", "a#b:443", "user@host:443" }) |authority| {
+        fields[1].value = authority;
+        try expectRequestFields(&fields, null, false);
+    }
+}
+
+test "request validation #12: Host fallback uses HTTP authority value rules" {
+    for ([_][]const u8{ "http", "https" }) |scheme| {
+        var fields = requestFields();
+        fields[2].value = scheme;
+        for ([_][]const u8{ "a b", "a\tb", "a/b", "a?b", "a#b", "user@host", "a\\b", "" }) |value| {
+            fields[3] = .{ .name = ":authority", .value = value };
+            try expectRequestFields(&fields, null, false);
+            fields[3].name = "host";
+            try expectRequestFields(&fields, null, false);
+        }
+        fields[3].value = "[::1]:443";
+        try expectRequestFields(&fields, null, true);
+    }
+}
+
 test "request validation #12: rejects repeated, unknown, response and late pseudo-headers" {
     const fields = requestFields();
     for (fields) |field| {
@@ -2872,14 +2978,19 @@ test "request validation #12: field names and values in headers and trailers" {
         .{ .name = "X-Test", .value = "value" },
         .{ .name = "x test", .value = "value" },
         .{ .name = "", .value = "value" },
-        .{ .name = "x-test", .value = "a\x00b" },
-        .{ .name = "x-test", .value = "a\rb" },
-        .{ .name = "x-test", .value = "a\nb" },
         .{ .name = "x-test", .value = " value" },
         .{ .name = "x-test", .value = "value " },
         .{ .name = "x-test", .value = "\tvalue" },
         .{ .name = "x-test", .value = "value\t" },
     }) |field| {
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+        try expectRequestFields(&fields, &.{field}, false);
+    }
+    for (0..128) |byte| {
+        const c: u8 = @intCast(byte);
+        if (c == '\t' or (c >= 0x20 and c != 0x7f)) continue;
+        const value = [_]u8{ 'a', c, 'b' };
+        const field: QpackField = .{ .name = "x-test", .value = &value };
         try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
         try expectRequestFields(&fields, &.{field}, false);
     }
@@ -2964,6 +3075,13 @@ test "request validation #12: field limits precede malformed fields" {
     try w.addFields(&(fields ++ malformed ++ too_many));
     try w.addFields(&malformed);
     try expectRequestError(error.TooManyHeaders, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+    // 68 fields decode, so the regular field limit is what rejects these.
+    for ([_]bool{ false, true }) |with_trailers| {
+        w.pos = 0;
+        try w.addFields(&(fields[0..3].* ++ malformed ++ too_many));
+        if (with_trailers) try w.addFields(&malformed);
+        try expectRequestError(error.TooManyHeaders, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+    }
     try std.testing.expectEqual(@as(usize, 0), FieldSectionHandler.calls);
 }
 
