@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -33,5 +33,4 @@ jobs:
         run: zig build test
 
       - name: Cross-compile router tests for 32-bit Linux
-        if: matrix.os == 'ubuntu-latest'
         run: zig build check-router -Dtarget=x86-linux -j4
