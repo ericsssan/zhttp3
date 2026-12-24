@@ -72,6 +72,17 @@
     closes once nothing is in flight. Without it the connection never
     closes.
 
+- Responses and push promises are validated before encoding. Fields are
+  rejected, not rewritten. (#13)
+  - `processRequest` returns `InvalidResponse` for a status outside 200–599,
+    an uppercase or otherwise invalid field name, a value with a control
+    character or leading or trailing space or tab, or a connection-specific
+    field. Such responses were sent before (statuses above 999 failed with
+    `BufferTooSmall`).
+  - `buildPushPromise` returns `InvalidPushPromise` for a malformed method,
+    path or field, and `processRequest` leaves that push out.
+  - `Error` gains both members, so exhaustive switches on it need new arms.
+
 ### Security
 
 - Enforce `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2): a decoded

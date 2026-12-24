@@ -168,6 +168,21 @@ Notes:
 - `qpack_blocked_streams` is 0, so the decoder never holds blocked header
   blocks while it waits for encoder-stream inserts.
 
+### Responses
+
+`processRequest` checks what the handler returns and does not rewrite it. The
+status must be 200–599. Field names must be lowercase tokens, values cannot
+have leading or trailing space or tab or ASCII controls other than an interior
+tab, and connection-specific fields (`connection`, `keep-alive`,
+`proxy-connection`, `te`, `transfer-encoding`, `upgrade`) are not allowed.
+Otherwise it returns `InvalidResponse`; reset the stream with
+H3_INTERNAL_ERROR. Content-Length is not checked against the body.
+
+A push promise follows the same field rules, except that `te: trailers` is
+allowed. An invalid one is left out. Add `:scheme` and `:authority` to
+`PushPromise.headers` before any other field: RFC 9114 requires both, and the
+library does not add or require them.
+
 ---
 
 ## Roadmap
