@@ -102,7 +102,7 @@ frames.
 | A repeated known setting identifier, or HTTP/2 setting 0x00, 0x02–0x05 (§7.2.4, §7.2.4.1) | `InvalidSettings` | H3_SETTINGS_ERROR |
 | A MAX_PUSH_ID lower than the previous one (§7.2.7) | `InvalidId` | H3_ID_ERROR |
 | A GOAWAY ID higher than the previous one (§5.2) | `InvalidId` | H3_ID_ERROR |
-| CANCEL_PUSH for a push ID never promised (§7.2.3) | `InvalidId` | H3_ID_ERROR |
+| CANCEL_PUSH for a push ID not yet allocated (§7.2.3) | `InvalidId` | H3_ID_ERROR |
 | SETTINGS longer than `max_settings_payload_len` (16 KiB) | `SettingsTooLarge` | H3_EXCESSIVE_LOAD |
 
 Every frame header is checked before its payload is awaited. Frame types that

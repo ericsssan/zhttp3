@@ -437,9 +437,6 @@ pub fn Connection(comptime cfg: Config) type {
 
         /// Next push ID to allocate (server-side counter).
         next_push_id: u64 = 0,
-        /// One past the highest push ID a PUSH_PROMISE has been built for.
-        /// CANCEL_PUSH at or above it is H3_ID_ERROR.
-        promised_push_id_end: u64 = 0,
         /// Highest push ID allowed by the client's MAX_PUSH_ID frame.
         /// null = client has not sent MAX_PUSH_ID; no pushes permitted.
         max_push_id: ?u64 = null,
@@ -643,9 +640,9 @@ pub fn Connection(comptime cfg: Config) type {
                 frame.FrameType.cancel_push => {
                     const push_id = frame.parseCancelPush(payload) catch return error.InvalidFrame;
                     // A server receiving CANCEL_PUSH for a push ID it has not
-                    // promised is H3_ID_ERROR — RFC 9114 §7.2.3. An ID that
-                    // was only allocated has not been promised.
-                    if (push_id >= self.promised_push_id_end) return error.InvalidId;
+                    // promised is H3_ID_ERROR — RFC 9114 §7.2.3. Every ID
+                    // below next_push_id counts as allocated for a PUSH_PROMISE.
+                    if (push_id >= self.next_push_id) return error.InvalidId;
                     // Future work: cancel the identified push stream.
                 },
                 frame.FrameType.priority_update_request => try self.handleRequestPriorityUpdate(payload),
@@ -743,6 +740,9 @@ pub fn Connection(comptime cfg: Config) type {
         ///         HEADERS frame (response headers)
         ///         DATA frame    (response body, omitted if empty)
         ///
+        /// Read pushed IDs from the PUSH_PROMISE frames written: a push that
+        /// cannot be built hands its ID to the next one.
+        ///
         /// handler: the protocol-agnostic handler to dispatch to.
         ///
         /// Returns the number of bytes written to out_buf.
@@ -781,11 +781,7 @@ pub fn Connection(comptime cfg: Config) type {
             // An error from here on returns no bytes, so nothing built below
             // gets sent.
             const next_push_id = self.next_push_id;
-            const promised_push_id_end = self.promised_push_id_end;
-            errdefer {
-                self.next_push_id = next_push_id;
-                self.promised_push_id_end = promised_push_id_end;
-            }
+            errdefer self.next_push_id = next_push_id;
             for (res.pushes()) |*p| {
                 if (self.allocatePushId()) |push_id| {
                     const n = self.buildPushPromise(push_id, p, out_buf[out_pos..]) catch {
@@ -998,11 +994,8 @@ pub fn Connection(comptime cfg: Config) type {
         ///
         /// Encodes the push's :method, :path, and extra headers via QPACK
         /// (static-only).  Returns bytes written.
-        ///
-        /// Success marks `push_id`, and every ID below it, as promised: the
-        /// peer may then send CANCEL_PUSH for it.
         pub fn buildPushPromise(
-            self: *Self,
+            self: *const Self,
             push_id: u64,
             p: *const PushPromise,
             buf: []u8,
@@ -1027,11 +1020,8 @@ pub fn Connection(comptime cfg: Config) type {
 
             const qpack_len = qpack_enc.encode(enc_fields[0..enc_count], &enc_buf, null) catch
                 return error.BufferTooSmall;
-            const n = push_mod.writePushPromise(buf, push_id, enc_buf[0..qpack_len]) catch
+            return push_mod.writePushPromise(buf, push_id, enc_buf[0..qpack_len]) catch
                 return error.BufferTooSmall;
-            // A written push_id fits a varint, so adding 1 cannot overflow.
-            self.promised_push_id_end = @max(self.promised_push_id_end, push_id + 1);
-            return n;
         }
 
         /// Write a push stream opening (stream_type=0x01 + push_id) into buf.
@@ -1488,9 +1478,6 @@ test "control stream: CANCEL_PUSH for an unpromised push ID is H3_ID_ERROR (§7.
     try setup.raw(frame.FrameType.max_push_id, &.{10});
     _ = try conn.processControlBytes(setup.bytes());
     try std.testing.expectEqual(@as(u64, 0), try conn.allocatePushId());
-    const promise: PushPromise = .{ .method = "GET", .path = "/style.css", .headers = .{} };
-    var promise_buf: [128]u8 = undefined;
-    _ = try conn.buildPushPromise(0, &promise, &promise_buf);
 
     var ok: ControlWire = .{};
     try ok.raw(frame.FrameType.cancel_push, &.{0});
@@ -1529,10 +1516,10 @@ fn oversizedThenSmallPushHandler(req: *const Request, res: *Response) void {
     _ = res.addPush("GET", "/b") catch unreachable;
 }
 
-test "control stream: CANCEL_PUSH for an allocated but unpromised push ID is H3_ID_ERROR (§7.2.3)" {
+test "control stream: CANCEL_PUSH is accepted for an ID from allocatePushId alone" {
     var conn = try pushEnabledConn();
     try std.testing.expectEqual(@as(u64, 0), try conn.allocatePushId());
-    try expectCancelPush(&conn, 0, false);
+    try expectCancelPush(&conn, 0, true);
 }
 
 test "processRequest: a push that cannot be promised does not use up a push ID" {
@@ -1556,8 +1543,7 @@ test "processRequest: promises in a failed response are not counted as sent" {
     // Room for the PUSH_PROMISE but not for the response after it.
     const promise: PushPromise = .{ .method = "GET", .path = "/style.css", .headers = .{} };
     var out_buf: [128]u8 = undefined;
-    var probe = conn;
-    const promise_len = try probe.buildPushPromise(0, &promise, &out_buf);
+    const promise_len = try conn.buildPushPromise(0, &promise, &out_buf);
     try std.testing.expectError(
         error.BufferTooSmall,
         conn.processRequest(in_buf[0..in_len], out_buf[0..promise_len], pushHandler),

@@ -34,24 +34,28 @@
     `error.Malformed` if the integer is missing or truncated, or if bytes
     follow it.
   - `settings.decodePayload` returns `DecodeError!Settings`.
-    `error.Incomplete` means an identifier/value pair is truncated.
+    `error.Incomplete` means an identifier/value pair is truncated and its
+    identifier is not reserved.
     `error.DuplicateSetting` means a recognized identifier was repeated,
     and `error.ReservedSetting` means an HTTP/2-reserved identifier was
     sent, with or without a value. Unknown identifiers are ignored.
   - `Connection.processControlBytes` returns `ControlError!usize`, with the
     number of bytes consumed on success. On error, the caller closes the
     connection using `controlErrorCode(err)`. Malformed single-integer
-    payloads and incomplete SETTINGS pairs map to H3_FRAME_ERROR. Duplicate
-    recognized settings and HTTP/2-reserved settings map to H3_SETTINGS_ERROR.
+    payloads and incomplete SETTINGS pairs map to H3_FRAME_ERROR, except that
+    a reserved identifier with a missing or truncated value maps to
+    H3_SETTINGS_ERROR. Duplicate recognized settings and HTTP/2-reserved
+    settings map to H3_SETTINGS_ERROR.
   - DATA, HEADERS, PUSH_PROMISE, and the HTTP/2-reserved frame types
     `0x02`, `0x06`, `0x08`, and `0x09` are fatal on the control stream.
     After the initial SETTINGS frame they map to H3_FRAME_UNEXPECTED.
     If any appears as the first frame, it maps to H3_MISSING_SETTINGS.
   - After an error, later `processControlBytes` calls return the same error
     and apply no more frames. (#37)
-  - CANCEL_PUSH for a push ID with no built PUSH_PROMISE is H3_ID_ERROR.
-    `Connection.buildPushPromise` now takes `*Connection` rather than
-    `*const Connection` to record it. (#37)
+  - `processRequest` no longer uses up a push ID on a PUSH_PROMISE it cannot
+    build: the next push gets the ID. If it returns an error, it also restores
+    the next push ID. CANCEL_PUSH is checked against that counter as before,
+    so IDs taken with `allocatePushId` directly are still accepted. (#37)
 
 - GOAWAY follows RFC 9114 §5.2. (#8)
   - `Connection.requestStarted` and `Shutdown.requestStarted` now take the
