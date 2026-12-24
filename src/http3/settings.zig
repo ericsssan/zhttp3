@@ -9,7 +9,8 @@
 //  - Duplicate identifiers are a connection error (H3_SETTINGS_ERROR).
 //  - Identifiers reserved from HTTP/2 (0x00, 0x02, 0x03, 0x04, 0x05) are a
 //    connection error (H3_SETTINGS_ERROR) — §7.2.4.1, §11.2.2.
-//  - A payload that ends inside a pair is malformed (H3_FRAME_ERROR) — §7.1.
+//  - A payload that ends inside a pair is malformed (H3_FRAME_ERROR) — §7.1,
+//    unless that pair's identifier is reserved (H3_SETTINGS_ERROR).
 //  - SETTINGS MUST NOT be sent on request or push streams.
 //
 // Known identifiers:
@@ -98,7 +99,8 @@ pub fn encodePayload(settings: Settings, buf: []u8) Error!usize {
 /// Unknown identifiers are silently ignored.
 /// Returns error.DuplicateSetting if a known identifier appears more than
 /// once, error.ReservedSetting for an identifier reserved from HTTP/2, and
-/// error.Incomplete if the payload ends inside a pair.
+/// error.Incomplete if the payload ends inside a pair. A reserved identifier
+/// is rejected even if its value is missing or truncated.
 ///
 /// Duplicate *unknown* identifiers are not detected: RFC 9114 §7.2.4 makes
 /// that a MAY, and tracking them would need storage proportional to the frame.
@@ -113,10 +115,11 @@ pub fn decodePayload(payload: []const u8) DecodeError!Settings {
         const id_r = varint.decode(payload[pos..]) catch return error.Incomplete;
         pos += id_r.consumed;
 
+        // The identifier alone is enough to reject it.
+        if (SettingId.isReservedHttp2(id_r.value)) return error.ReservedSetting;
+
         const val_r = varint.decode(payload[pos..]) catch return error.Incomplete;
         pos += val_r.consumed;
-
-        if (SettingId.isReservedHttp2(id_r.value)) return error.ReservedSetting;
 
         switch (id_r.value) {
             SettingId.qpack_max_table_capacity => {
@@ -283,4 +286,13 @@ test "decodePayload: payload ending inside a pair is Incomplete" {
     // Identifier, then a 2-byte varint value cut short.
     const short_value = [_]u8{ @intCast(SettingId.max_field_section_size), 0x40 };
     try std2.testing.expectError(error.Incomplete, decodePayload(&short_value));
+}
+
+test "decodePayload: HTTP/2 setting identifier with no value is still reserved" {
+    const std2 = @import("std");
+    for ([_]u8{ 0x00, 0x02, 0x03, 0x04, 0x05 }) |id| {
+        try std2.testing.expectError(error.ReservedSetting, decodePayload(&.{id}));
+        // A value cut short does not change the answer.
+        try std2.testing.expectError(error.ReservedSetting, decodePayload(&.{ id, 0x40 }));
+    }
 }

@@ -88,7 +88,8 @@ MAX_PUSH_ID (0xD)  — flow control for server push
 
 Control-stream validation (`Connection.processControlBytes`). Every failure
 is a connection error; `connection.controlErrorCode(err)` gives the code to
-close with:
+close with. The error is sticky: later calls return it and apply no more
+frames.
 
 | Peer sends | Zig error | H3 error code |
 |---|---|---|
@@ -97,11 +98,11 @@ close with:
 | DATA, HEADERS or PUSH_PROMISE (§7.2.1, §7.2.2, §7.2.5) | `UnexpectedFrame` | H3_FRAME_UNEXPECTED |
 | HTTP/2 frame type 0x02, 0x06, 0x08 or 0x09 (§7.2.8) | `UnexpectedFrame` | H3_FRAME_UNEXPECTED |
 | GOAWAY, CANCEL_PUSH or MAX_PUSH_ID whose payload is not exactly one varint, including a length of 0 or over 8 (§7.1) | `InvalidFrame` | H3_FRAME_ERROR |
-| SETTINGS payload that ends inside a pair (§7.1) | `InvalidFrame` | H3_FRAME_ERROR |
+| SETTINGS payload that ends inside a pair with a non-reserved identifier (§7.1) | `InvalidFrame` | H3_FRAME_ERROR |
 | A repeated known setting identifier, or HTTP/2 setting 0x00, 0x02–0x05 (§7.2.4, §7.2.4.1) | `InvalidSettings` | H3_SETTINGS_ERROR |
 | A MAX_PUSH_ID lower than the previous one (§7.2.7) | `InvalidId` | H3_ID_ERROR |
 | A GOAWAY ID higher than the previous one (§5.2) | `InvalidId` | H3_ID_ERROR |
-| CANCEL_PUSH for a push ID never promised (§7.2.3) | `InvalidId` | H3_ID_ERROR |
+| CANCEL_PUSH for a push ID not yet allocated (§7.2.3) | `InvalidId` | H3_ID_ERROR |
 | SETTINGS longer than `max_settings_payload_len` (16 KiB) | `SettingsTooLarge` | H3_EXCESSIVE_LOAD |
 
 Every frame header is checked before its payload is awaited. Frame types that

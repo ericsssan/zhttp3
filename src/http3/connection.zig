@@ -450,6 +450,9 @@ pub fn Connection(comptime cfg: Config) type {
         /// Unknown payloads are discarded as they arrive, so the caller never
         /// has to buffer one whole.
         control_skip_remaining: u64 = 0,
+        /// First error `processControlBytes` returned. The connection has to
+        /// close, so every later call returns it and applies nothing.
+        control_error: ?ControlError = null,
 
         /// Optional cumulative client-initiated bidirectional stream limit
         /// advertised by the transport. Update this when that limit increases.
@@ -509,8 +512,17 @@ pub fn Connection(comptime cfg: Config) type {
         /// as their bytes arrive and count as consumed.
         ///
         /// Returns the number of bytes consumed. Any error is a connection
-        /// error; close with `controlErrorCode(err)`.
+        /// error; close with `controlErrorCode(err)`. It is sticky: later
+        /// calls return the same error without reading `buf`.
         pub fn processControlBytes(self: *Self, buf: []const u8) ControlError!usize {
+            if (self.control_error) |err| return err;
+            return self.consumeControlFrames(buf) catch |err| {
+                self.control_error = err;
+                return err;
+            };
+        }
+
+        fn consumeControlFrames(self: *Self, buf: []const u8) ControlError!usize {
             var pos: usize = 0;
             while (pos < buf.len) {
                 // Discard the rest of an unknown frame's payload.
@@ -629,7 +641,7 @@ pub fn Connection(comptime cfg: Config) type {
                     const push_id = frame.parseCancelPush(payload) catch return error.InvalidFrame;
                     // A server receiving CANCEL_PUSH for a push ID it has not
                     // promised is H3_ID_ERROR — RFC 9114 §7.2.3. Every ID
-                    // below next_push_id has been allocated for a PUSH_PROMISE.
+                    // below next_push_id counts as allocated for a PUSH_PROMISE.
                     if (push_id >= self.next_push_id) return error.InvalidId;
                     // Future work: cancel the identified push stream.
                 },
@@ -728,6 +740,9 @@ pub fn Connection(comptime cfg: Config) type {
         ///         HEADERS frame (response headers)
         ///         DATA frame    (response body, omitted if empty)
         ///
+        /// Read pushed IDs from the PUSH_PROMISE frames written: a push that
+        /// cannot be built hands its ID to the next one.
+        ///
         /// handler: the protocol-agnostic handler to dispatch to.
         ///
         /// Returns the number of bytes written to out_buf.
@@ -763,9 +778,17 @@ pub fn Connection(comptime cfg: Config) type {
             var out_pos: usize = 0;
 
             // 6a. PUSH_PROMISE frames (one per queued push).
+            // An error from here on returns no bytes, so nothing built below
+            // gets sent.
+            const next_push_id = self.next_push_id;
+            errdefer self.next_push_id = next_push_id;
             for (res.pushes()) |*p| {
                 if (self.allocatePushId()) |push_id| {
-                    const n = self.buildPushPromise(push_id, p, out_buf[out_pos..]) catch continue;
+                    const n = self.buildPushPromise(push_id, p, out_buf[out_pos..]) catch {
+                        // Not promised: leave the ID for the next push.
+                        self.next_push_id = push_id;
+                        continue;
+                    };
                     out_pos += n;
                 } else |_| {
                     // PushNotAllowed — skip silently.
@@ -1463,6 +1486,83 @@ test "control stream: CANCEL_PUSH for an unpromised push ID is H3_ID_ERROR (§7.
     var bad: ControlWire = .{};
     try bad.raw(frame.FrameType.cancel_push, &.{1});
     try std.testing.expectError(error.InvalidId, conn.processControlBytes(bad.bytes()));
+}
+
+/// A connection that has received SETTINGS and MAX_PUSH_ID 10.
+fn pushEnabledConn() !DefaultConn {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.max_push_id, &.{10});
+    _ = try conn.processControlBytes(w.bytes());
+    return conn;
+}
+
+fn expectCancelPush(conn: *DefaultConn, push_id: u8, accepted: bool) !void {
+    var w: ControlWire = .{};
+    try w.raw(frame.FrameType.cancel_push, &.{push_id});
+    if (accepted) {
+        try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    } else {
+        try std.testing.expectError(error.InvalidId, conn.processControlBytes(w.bytes()));
+    }
+}
+
+fn oversizedThenSmallPushHandler(req: *const Request, res: *Response) void {
+    _ = req;
+    res.status = 200;
+    res.body = "main";
+    _ = res.addPush("GET", "/" ++ @as([200]u8, @splat('a'))) catch unreachable;
+    _ = res.addPush("GET", "/b") catch unreachable;
+}
+
+test "control stream: CANCEL_PUSH is accepted for an ID from allocatePushId alone" {
+    var conn = try pushEnabledConn();
+    try std.testing.expectEqual(@as(u64, 0), try conn.allocatePushId());
+    try expectCancelPush(&conn, 0, true);
+}
+
+test "processRequest: a push that cannot be promised does not use up a push ID" {
+    var conn = try pushEnabledConn();
+    conn.peer_settings.max_field_section_size = 150;
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [1024]u8 = undefined;
+    _ = try conn.processRequest(in_buf[0..in_len], &out_buf, oversizedThenSmallPushHandler);
+
+    // Only the second push was promised, with ID 0.
+    try std.testing.expectEqual(@as(u64, 1), conn.next_push_id);
+    try expectCancelPush(&conn, 0, true);
+    try expectCancelPush(&conn, 1, false);
+}
+
+test "processRequest: promises in a failed response are not counted as sent" {
+    var conn = try pushEnabledConn();
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    // Room for the PUSH_PROMISE but not for the response after it.
+    const promise: PushPromise = .{ .method = "GET", .path = "/style.css", .headers = .{} };
+    var out_buf: [128]u8 = undefined;
+    const promise_len = try conn.buildPushPromise(0, &promise, &out_buf);
+    try std.testing.expectError(
+        error.BufferTooSmall,
+        conn.processRequest(in_buf[0..in_len], out_buf[0..promise_len], pushHandler),
+    );
+    try std.testing.expectEqual(@as(u64, 0), conn.next_push_id);
+    try expectCancelPush(&conn, 0, false);
+}
+
+test "control stream: an error is sticky and later frames are not applied" {
+    var conn = try pushEnabledConn();
+    var bad: ControlWire = .{};
+    try bad.raw(frame.FrameType.max_push_id, &.{9});
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(bad.bytes()));
+
+    var good: ControlWire = .{};
+    try good.raw(frame.FrameType.max_push_id, &.{20});
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(good.bytes()));
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(""));
+    try std.testing.expectEqual(@as(?u64, 10), conn.max_push_id);
 }
 
 test "control stream: single-varint payload with trailing bytes is H3_FRAME_ERROR (§7.1)" {
