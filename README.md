@@ -129,20 +129,33 @@ or invalid, repeated or mismatched Content-Length (RFC 9114 §4.1.2).
 (H3_FRAME_UNEXPECTED) close the connection. The helper maps `Incomplete`
 to H3_REQUEST_INCOMPLETE. The same error covers missing HEADERS and a frame
 cut off at FIN. If a frame was cut off at FIN, the caller must close the
-connection with H3_FRAME_ERROR. Further request validation is tracked in
+connection with H3_FRAME_ERROR.
+
+To tell the two apart after `Incomplete`, walk the buffer from offset 0. While
+`offset < buf.len`, call `frame.parseHeader(buf[offset..])`. If it returns
+`error.Incomplete`, or `hdr.payload_len > buf.len - offset - hdr.header_len`,
+a frame was cut off at FIN. Otherwise add `hdr.header_len + hdr.payload_len`
+to `offset`. If the walk reaches the end of the buffer, no HEADERS frame
+arrived.
+
+Further request validation is tracked in
 [#12](https://github.com/ericsssan/zhttp3/issues/12).
 
 ### Limits
 
 Request limits apply when `processRequest` runs after FIN. Until FIN, stop
-buffering and reset the stream once its byte count exceeds
+buffering, reset the stream and send STOP_SENDING, both with
+H3_EXCESSIVE_LOAD, once its byte count exceeds
 `16 + max_request_header_block + max_request_body_size + max_request_skipped_size`
 (about 96 KiB by default). No accepted request is longer. The 16 bytes cover
 the maximum type and length prefix of the initial HEADERS frame.
 
+Control-stream payload limits are checked by `processControlBytes` from each
+frame's length prefix, before the payload is buffered.
+
 | Limit | Default | Over the limit |
 |-------|---------|----------------|
-| Request PRIORITY_UPDATE payload (`max_priority_update_payload_len`) | 16 KiB | `PriorityUpdateTooLarge` → H3_EXCESSIVE_LOAD |
+| Control-stream PRIORITY_UPDATE payload (request streams) (`max_priority_update_payload_len`) | 16 KiB | `PriorityUpdateTooLarge` → H3_EXCESSIVE_LOAD |
 | Control-stream SETTINGS payload (`max_settings_payload_len`) | 16 KiB | `SettingsTooLarge` → H3_EXCESSIVE_LOAD |
 | GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
 | Unknown control-stream frames | skipped as they arrive | never buffered |
