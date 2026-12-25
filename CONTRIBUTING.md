@@ -24,8 +24,18 @@ their seed inputs, and `--fuzz=<N>` mutates them for about N runs each:
 zig build fuzz --fuzz=200K
 ```
 
-With Zig 0.17.0 this exits 0 even when a target fails, so check the output for
-`input saved to`.
+A failing target prints a stack trace and a line such as
+
+```
+error: test 'fuzz.test.fuzz: request stream' exited with code 1; input saved to '.zig-cache/f/crash'
+```
+
+(or `terminated with signal ...` after a panic). With `--fuzz`, Zig 0.17.0 can
+exit 0 after such a failure, so the exit code alone is not enough: a run passed
+only if no line of its output starts with `error:`.
+
+If a target saves an input, report it privately as described in
+[SECURITY.md](SECURITY.md). Do not attach it to a public issue.
 
 Use Zig 0.17.0, the version pinned in CI, to run the same formatting check locally.
 

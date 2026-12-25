@@ -213,6 +213,19 @@ fn checkControlStream(input: []const u8) !void {
 
 const empty_settings = shortFrame(0x04, "");
 
+/// A PRIORITY_UPDATE frame for a request stream ID, written as a two-byte varint.
+fn priorityUpdate(comptime stream_id: u14, comptime value: []const u8) []const u8 {
+    const id = [_]u8{ 0x40 | @as(u8, stream_id >> 8), @truncate(stream_id) };
+    return &([_]u8{ 0x80, 0x0f, 0x07, 0x00, id.len + value.len } ++ id ++ value[0..value.len].*);
+}
+
+/// One PRIORITY_UPDATE for each of the first `count` request streams.
+fn priorityUpdates(comptime count: usize) []const u8 {
+    var out: []const u8 = "";
+    for (0..count) |i| out = out ++ priorityUpdate(4 * i, "u=4");
+    return out;
+}
+
 const control_seeds = [_][]const u8{
     empty_settings,
     shortFrame(0x04, &.{ 0x01, 0x50, 0x00, 0x06, 0x80, 0x01, 0x00, 0x00 }) ++
@@ -220,6 +233,10 @@ const control_seeds = [_][]const u8{
     // PRIORITY_UPDATE (type 0xf0700) for streams 0 and 4.
     empty_settings ++ [_]u8{ 0x80, 0x0f, 0x07, 0x00, 0x07, 0x00 } ++ "u=1, i" ++
         [_]u8{ 0x80, 0x0f, 0x07, 0x00, 0x04, 0x04 } ++ "u=7",
+    // Repeated PRIORITY_UPDATE: stream 0 again after stream 4, then more
+    // streams than are retained.
+    empty_settings ++ priorityUpdate(0, "u=1") ++ priorityUpdate(4, "u=2") ++
+        priorityUpdate(0, "u=5, i") ++ priorityUpdates(connection.max_request_priority_updates + 1),
     // Grease frame, then MAX_PUSH_ID going up and down.
     empty_settings ++ shortFrame(0x21, "abc") ++ shortFrame(0x0d, &.{0x08}) ++ shortFrame(0x0d, &.{0x07}),
     // Errors: no SETTINGS first, second SETTINGS, DATA, trailing bytes.
@@ -249,7 +266,28 @@ var seen: struct {
     called: bool,
     body: [64]u8,
     body_len: usize,
+    /// The regular fields the response should carry, copied from the request.
+    fields: [server_types.MAX_HEADERS]qpack.Field,
+    field_count: usize,
+    /// The path of the request, which the handler also promises.
+    path: []const u8,
+    strings: [4096]u8,
+    strings_len: usize,
+
+    fn copy(self: *@This(), s: []const u8) []const u8 {
+        const out = self.strings[self.strings_len..][0..s.len];
+        @memcpy(out, s);
+        self.strings_len += s.len;
+        return out;
+    }
 } = undefined;
+
+/// Add a field to the response and remember it.
+fn echoField(res: *Response, name: []const u8, value: []const u8) void {
+    res.headers.add(name, value) catch unreachable;
+    seen.fields[seen.field_count] = .{ .name = seen.copy(name), .value = seen.copy(value) };
+    seen.field_count += 1;
+}
 
 /// Echo the request into the response and a push promise.
 fn echoHandler(req: *const Request, res: *Response) void {
@@ -258,13 +296,16 @@ fn echoHandler(req: *const Request, res: *Response) void {
     @memcpy(seen.body[0..req.body.len], req.body);
 
     res.body = req.body;
-    res.headers.add("x-method", req.method) catch unreachable;
-    res.headers.add("x-path", req.path) catch unreachable;
-    res.headers.add("x-query", req.query) catch unreachable;
+    seen.field_count = 0;
+    seen.strings_len = 0;
+    seen.path = seen.copy(req.path);
+    echoField(res, "x-method", req.method);
+    echoField(res, "x-path", req.path);
+    echoField(res, "x-query", req.query);
     for (req.headers.items()) |h| {
         // `te: trailers` is valid in a request but not in a response.
         if (std.mem.eql(u8, h.name, "te")) continue;
-        res.headers.add(h.name, h.value) catch break;
+        echoField(res, h.name, h.value);
     }
     _ = res.addPush("GET", req.path) catch unreachable;
 }
@@ -286,13 +327,25 @@ fn joinData(input: []const u8, out: []u8) ![]const u8 {
     return out[0..len];
 }
 
-/// Check that an echoed response is PUSH_PROMISE*, HEADERS, DATA? and that it
-/// carries the request body.
+fn expectField(name: []const u8, value: []const u8, actual: qpack.Field) !void {
+    try testing.expectEqualStrings(name, actual.name);
+    try testing.expectEqualStrings(value, actual.value);
+}
+
+/// Whether the handler's push of `path` can be promised.
+fn isPushablePath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/") and std.mem.indexOfAny(u8, path, " \t#") == null;
+}
+
+/// Check that an echoed response is PUSH_PROMISE?, HEADERS, DATA?, that the
+/// push is promised when it can be, and that the fields and body are the
+/// request's.
 fn checkResponse(out: []const u8, body: []const u8) !void {
     var fields: [server_types.MAX_HEADERS + 1]qpack.Field = undefined;
     var strings: [2048]u8 = undefined;
     var pos: usize = 0;
     var headers = false;
+    var promises: usize = 0;
     var data: []const u8 = "";
     while (pos < out.len) {
         const h = try frame.parseHeader(out[pos..]);
@@ -303,16 +356,23 @@ fn checkResponse(out: []const u8, body: []const u8) !void {
         switch (h.frame_type) {
             frame.FrameType.push_promise => {
                 try testing.expect(!headers);
+                promises += 1;
                 const p = try push.parsePushPromise(payload);
-                _ = try qpack.decoder.decode(p.header_block, &fields, &strings, null);
+                try testing.expectEqual(0, p.push_id);
+                const count = try qpack.decoder.decode(p.header_block, &fields, &strings, null);
+                try testing.expectEqual(2, count);
+                try expectField(":method", "GET", fields[0]);
+                try expectField(":path", seen.path, fields[1]);
             },
             frame.FrameType.headers => {
                 try testing.expect(!headers);
                 headers = true;
                 const count = try qpack.decoder.decode(payload, &fields, &strings, null);
-                try testing.expect(count >= 4);
-                try testing.expectEqualStrings(":status", fields[0].name);
-                try testing.expectEqualStrings("200", fields[0].value);
+                try testing.expectEqual(seen.field_count + 1, count);
+                try expectField(":status", "200", fields[0]);
+                for (seen.fields[0..seen.field_count], fields[1..count]) |expected, actual| {
+                    try expectField(expected.name, expected.value, actual);
+                }
             },
             frame.FrameType.data => {
                 try testing.expect(headers and data.len == 0);
@@ -323,6 +383,7 @@ fn checkResponse(out: []const u8, body: []const u8) !void {
         pos = end;
     }
     try testing.expect(headers);
+    try testing.expectEqual(@intFromBool(isPushablePath(seen.path)), promises);
     try testing.expectEqualSlices(u8, body, data);
 }
 
@@ -358,6 +419,9 @@ const request_seeds = [_][]const u8{
     shortFrame(0x01, &([_]u8{ 0x00, 0x00, 0xd1, 0xd7, 0x51, 0x06, '/', 'a', '?', 'b', '=', '1' } ++
         [_]u8{ 0x50, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff } ++
         [_]u8{ 0x54, 0x01, '2', 0x23, 'x', '-', 'a', 0x03, 'b', ' ', 'c' })) ++ shortFrame(0x00, "ok"),
+    // A body in several DATA frames, over 16 bytes in all.
+    shortFrame(0x01, &get_block) ++ shortFrame(0x00, "0123456789abcdef") ++
+        shortFrame(0x00, "0123456789abcdef") ++ shortFrame(0x00, "tail"),
     // CONNECT.
     shortFrame(0x01, &.{ 0x00, 0x00, 0xcf, 0x50, 0x08, 'h', 'o', 's', 't', ':', '4', '4', '3' }),
     // Errors: DATA first, SETTINGS on a request stream, truncated frame,
@@ -381,12 +445,12 @@ test "fuzz: request stream" {
 
 // A seed that stopped parsing would leave the fuzzer exploring errors only.
 test "fuzz: valid seeds reach the handler and the settled control state" {
-    for (request_seeds[0..4]) |seed| {
+    for (request_seeds[0..5]) |seed| {
         seen.called = false;
         try checkRequest(seed);
         try testing.expect(seen.called);
     }
-    for (control_seeds[0..3]) |seed| {
+    for (control_seeds[0..4]) |seed| {
         var conn = newControlConn();
         try testing.expectEqual(seed.len, try conn.processControlBytes(seed));
     }
