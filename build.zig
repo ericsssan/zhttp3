@@ -88,7 +88,7 @@ pub fn build(b: *std.Build) void {
     const stream_h3_tests = b.addTest(.{ .root_module = stream_h3_mod });
     test_step.dependOn(&b.addRunArtifact(stream_h3_tests).step);
 
-    const qpack_tests = b.addTest(.{ .root_module = qpack_mod });
+    const qpack_tests = b.addTest(.{ .root_module = qpack_mod, .use_llvm = true });
     test_step.dependOn(&b.addRunArtifact(qpack_tests).step);
 
     const push_tests = b.addTest(.{ .root_module = push_mod });
@@ -138,4 +138,26 @@ pub fn build(b: *std.Build) void {
 
     const middleware_tests = b.addTest(.{ .root_module = middleware_mod });
     test_step.dependOn(&b.addRunArtifact(middleware_tests).step);
+
+    // Fuzz targets, the tests named "fuzz: ...". `zig build fuzz` runs only
+    // these; the QPACK ones are also part of qpack_tests above.
+    // Binaries with fuzz targets use LLVM: the self-hosted x86_64 backend does
+    // not instrument them for coverage.
+    const fuzz_step = b.step("fuzz", "Run the fuzz targets on their seeds, or fuzz them with --fuzz=<N>");
+    const fuzz_filters: []const []const u8 = &.{"fuzz: "};
+
+    const http3_fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("src/http3/fuzz.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    http3_fuzz_mod.addImport("qpack", qpack_mod);
+    http3_fuzz_mod.addImport("server_types", server_types_mod);
+    const http3_fuzz = b.addTest(.{ .root_module = http3_fuzz_mod, .filters = fuzz_filters, .use_llvm = true });
+    const run_http3_fuzz = b.addRunArtifact(http3_fuzz);
+    test_step.dependOn(&run_http3_fuzz.step);
+    fuzz_step.dependOn(&run_http3_fuzz.step);
+
+    const qpack_fuzz = b.addTest(.{ .root_module = qpack_mod, .filters = fuzz_filters, .use_llvm = true });
+    fuzz_step.dependOn(&b.addRunArtifact(qpack_fuzz).step);
 }

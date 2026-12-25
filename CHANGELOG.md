@@ -99,3 +99,8 @@
   QPACK_ENCODER_STREAM_ERROR (0x0201), instead of waiting for the bytes to be buffered. (#5)
 - Control-stream and request-stream frame length limits were added in #33
   and #35; README now documents every limit. (#5)
+
+### Added
+
+- Fuzz targets for the QPACK, Huffman, HTTP/3 frame, SETTINGS, control-stream
+  and request-stream parsers, run by `zig build fuzz` and in CI. (#9)

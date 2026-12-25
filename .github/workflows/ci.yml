@@ -32,5 +32,25 @@ jobs:
       - name: Test
         run: zig build test
 
+      # `zig build fuzz --fuzz` exits 0 when a target fails, so look for the
+      # failure in its output. Only the target name is printed, not the input.
+      - name: Fuzz
+        timeout-minutes: 10
+        run: |
+          zig build fuzz --fuzz=200K > fuzz.log 2>&1 || { echo "zig build fuzz failed"; exit 1; }
+          if grep -q '^error:' fuzz.log; then
+            grep -o "^error: test '[^']*'" fuzz.log || true
+            echo "zig build fuzz reported an error"
+            exit 1
+          fi
+          grep -q 'FUZZING REPORT' fuzz.log
+          sed -n '/FUZZING REPORT/,$p' fuzz.log
+
+      # setup-zig saves the Zig cache after the job. Leave out the fuzzer's
+      # working directory, which holds its inputs.
+      - name: Remove fuzz inputs
+        if: always()
+        run: rm -rf "${ZIG_LOCAL_CACHE_DIR:-.zig-cache}/f"
+
       - name: Cross-compile router tests for 32-bit Linux
         run: zig build check-router -Dtarget=x86-linux -j4
