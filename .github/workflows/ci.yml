@@ -32,5 +32,15 @@ jobs:
       - name: Test
         run: zig build test
 
+      # `zig build fuzz --fuzz` exits 0 when a target fails, so look for the
+      # failure in its output. Only the target name is printed, not the input.
+      - name: Fuzz
+        timeout-minutes: 10
+        run: |
+          zig build fuzz --fuzz=200K > fuzz.log 2>&1 || { echo "zig build fuzz failed"; exit 1; }
+          if grep -o "^error: test '[^']*'" fuzz.log; then exit 1; fi
+          grep -q 'FUZZING REPORT' fuzz.log
+          sed -n '/FUZZING REPORT/,$p' fuzz.log
+
       - name: Cross-compile router tests for 32-bit Linux
         run: zig build check-router -Dtarget=x86-linux -j4

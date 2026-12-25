@@ -17,6 +17,16 @@ cd zhttp3
 zig build test
 ```
 
+Fuzz targets are the tests named `fuzz: ...`. `zig build fuzz` runs them on
+their seed inputs, and `--fuzz=<N>` mutates them for about N runs each:
+
+```sh
+zig build fuzz --fuzz=200K
+```
+
+With Zig 0.17.0 this exits 0 even when a target fails, so check the output for
+`input saved to`.
+
 Use Zig 0.17.0, the version pinned in CI, to run the same formatting check locally.
 
 ```sh
