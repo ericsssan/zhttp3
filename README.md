@@ -96,13 +96,35 @@ single decimal value matching the total DATA length. CONNECT tunnel bytes are
 excluded from the comparison. Omit Content-Length when forwarding a CONNECT
 request.
 
+Before dispatch, `processRequest` checks pseudo-header order, presence, and
+values. The method must be a token. A URI scheme starts with an ASCII letter
+and can then contain letters, digits, `+`, `-`, or `.`. For every scheme,
+`:path` must start with `/` or be exactly `*` for OPTIONS, and cannot
+contain space, tab, or `#`.
+
+For `http`, `https`, and ordinary CONNECT, the authority must contain a
+host and no userinfo. Across schemes, spaces, tabs, `/`, `?`, `#`, and
+backslashes are disallowed in the authority. For `http` and `https`,
+`:authority` and Host must match byte for byte when both are present
+(RFC 9114 §§4.2–4.4 and RFC 9110 §§4.2.1–4.2.2, 9.1).
+
+In headers and trailers, field names must be lowercase tokens. Field values
+cannot contain leading or trailing space or tab, or ASCII controls other
+than an interior tab. Connection-specific fields are rejected, with
+`te: trailers` allowed in initial headers (RFC 9114 §§4.2, 10.3 and RFC
+9110 §§5.1, 5.5).
+
+`Request.scheme` and `Request.authority` are optional slices borrowed for the
+handler call. For HTTP(S), `authority` falls back to Host when `:authority`
+is absent. Ordinary CONNECT has no scheme.
+
 If trailer validation fails, an error decoding the initial headers or
 checking their field limits takes precedence. This includes `TooManyHeaders`
 and `HeaderSectionTooLarge`.
 
 Use `connection.requestErrorCode(err)` for request errors. `InvalidFrame`
-is a stream error (H3_MESSAGE_ERROR) for an invalid, repeated or mismatched
-Content-Length, or for a pseudo-header or Content-Length in trailers.
+is a stream error (H3_MESSAGE_ERROR) for a malformed request field section
+or invalid, repeated or mismatched Content-Length (RFC 9114 §4.1.2).
 `InvalidHeaders` (QPACK_DECOMPRESSION_FAILED) and `UnexpectedFrame`
 (H3_FRAME_UNEXPECTED) close the connection. The helper maps `Incomplete`
 to H3_REQUEST_INCOMPLETE. The same error covers missing HEADERS and a frame
@@ -158,6 +180,21 @@ Notes:
   against a field-section limit.
 - `qpack_blocked_streams` is 0, so the decoder never holds blocked header
   blocks while it waits for encoder-stream inserts.
+
+### Responses
+
+`processRequest` checks what the handler returns and does not rewrite it. The
+status must be 200–599. Field names must be lowercase tokens, values cannot
+have leading or trailing space or tab or ASCII controls other than an interior
+tab, and connection-specific fields (`connection`, `keep-alive`,
+`proxy-connection`, `te`, `transfer-encoding`, `upgrade`) are not allowed.
+Otherwise it returns `InvalidResponse`; reset the stream with
+H3_INTERNAL_ERROR. Content-Length is not checked against the body.
+
+A push promise follows the same field rules, except that `te: trailers` is
+allowed. An invalid one is left out. Add `:scheme` and `:authority` to
+`PushPromise.headers` before any other field: RFC 9114 requires both, and the
+library does not add or require them.
 
 ---
 

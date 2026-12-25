@@ -110,6 +110,13 @@ pub const Error = error{
     /// SETTINGS_MAX_FIELD_SECTION_SIZE, so it is not sent (RFC 9114 §4.2.2).
     /// For a response, requestErrorCode maps this to H3_INTERNAL_ERROR.
     PeerFieldSectionTooLarge,
+    /// The handler's status or header fields would make the response malformed
+    /// (RFC 9114 §4.1.2), so it is not sent. requestErrorCode maps this to
+    /// H3_INTERNAL_ERROR.
+    InvalidResponse,
+    /// A PushPromise would make a malformed promised request (RFC 9114 §4.1.2),
+    /// so buildPushPromise does not write it.
+    InvalidPushPromise,
     /// Output buffer is too small.
     BufferTooSmall,
     /// A varint value is out of range.
@@ -230,9 +237,208 @@ pub fn requestErrorCode(err: Error) H3Error {
         error.BodyTooLarge,
         error.SkippedFramesTooLarge,
         => .excessive_load,
-        error.PeerFieldSectionTooLarge, error.BufferTooSmall => .internal_error,
+        error.PeerFieldSectionTooLarge, error.InvalidResponse, error.BufferTooSmall => .internal_error,
         else => .internal_error,
     };
+}
+
+fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
+    const Pseudo = enum { method, path, scheme, authority };
+    var method: ?[]const u8 = null;
+    var path: ?[]const u8 = null;
+    var req: Request = .{ .method = "", .path = "", .query = "", .headers = .{}, .body = body };
+    var content_length: ?u64 = null;
+
+    for (fields) |field| {
+        try validateFieldValue(field.value);
+        if (std.mem.startsWith(u8, field.name, ":")) {
+            if (req.headers.len != 0) return error.InvalidFrame;
+            const pseudo = std.meta.stringToEnum(Pseudo, field.name[1..]) orelse return error.InvalidFrame;
+            const slot = switch (pseudo) {
+                .method => &method,
+                .path => &path,
+                .scheme => &req.scheme,
+                .authority => &req.authority,
+            };
+            if (slot.* != null) return error.InvalidFrame;
+            slot.* = field.value;
+        } else {
+            try validateRegularField(field, .headers);
+            if (std.mem.eql(u8, field.name, "content-length")) {
+                // RFC 9110 §8.6 allows rejecting duplicate values, even if identical.
+                if (content_length != null or field.value.len == 0) return error.InvalidFrame;
+                for (field.value) |c| {
+                    if (!std.ascii.isDigit(c)) return error.InvalidFrame;
+                }
+                content_length = std.fmt.parseInt(u64, field.value, 10) catch return error.InvalidFrame;
+            }
+            try req.headers.add(field.name, field.value);
+        }
+    }
+
+    req.method = method orelse return error.InvalidFrame;
+    if (!isToken(req.method)) return error.InvalidFrame;
+    if (std.mem.eql(u8, req.method, "CONNECT")) {
+        const authority = req.authority orelse return error.InvalidFrame;
+        if (req.scheme != null or path != null or !validAuthority(authority)) return error.InvalidFrame;
+        // CONNECT DATA carries tunnel bytes rather than content (RFC 9114 §4.4).
+        return req;
+    }
+
+    const scheme = req.scheme orelse return error.InvalidFrame;
+    if (!isScheme(scheme)) return error.InvalidFrame;
+    const target = path orelse return error.InvalidFrame;
+    if (target.len == 0 or std.mem.indexOfAny(u8, target, " \t#") != null) return error.InvalidFrame;
+    // RFC 9114 §4.3.1: a path that starts with "/", or "*" for OPTIONS.
+    if (target[0] != '/' and !(std.mem.eql(u8, target, "*") and std.mem.eql(u8, req.method, "OPTIONS")))
+        return error.InvalidFrame;
+    if (req.authority) |authority| {
+        if (std.mem.indexOfAny(u8, authority, invalid_authority_chars) != null) return error.InvalidFrame;
+    }
+
+    if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https")) {
+        for (req.headers.items()) |field| {
+            if (!std.mem.eql(u8, field.name, "host")) continue;
+            if (req.authority) |authority| {
+                if (!std.mem.eql(u8, authority, field.value)) return error.InvalidFrame;
+            } else {
+                req.authority = field.value;
+            }
+        }
+        const authority = req.authority orelse return error.InvalidFrame;
+        if (!validAuthority(authority)) return error.InvalidFrame;
+    }
+
+    if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+        req.path = target[0..q];
+        req.query = target[q + 1 ..];
+    } else {
+        req.path = target;
+    }
+    if (content_length) |length| {
+        if (length != body.len) return error.InvalidFrame;
+    }
+    return req;
+}
+
+const invalid_authority_chars = "/?# \t\\";
+
+fn validAuthority(value: []const u8) bool {
+    // HTTP(S) and CONNECT require a host and exclude userinfo.
+    // RFC 9110 §§4.2.1–4.2.2 and RFC 9114 §§4.3.1, 4.4.
+    return value.len != 0 and value[0] != ':' and
+        std.mem.indexOfAny(u8, value, invalid_authority_chars ++ "@") == null;
+}
+
+/// A method is a token (RFC 9110 §§5.6.2, 9.1).
+fn isToken(value: []const u8) bool {
+    for (value) |c| {
+        if (!isTokenChar(c)) return false;
+    }
+    return value.len > 0;
+}
+
+fn isTokenChar(c: u8) bool {
+    return switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+/// RFC 3986 §3.1: a letter, then letters, digits, "+", "-" or ".".
+fn isScheme(value: []const u8) bool {
+    if (value.len == 0 or !std.ascii.isAlphabetic(value[0])) return false;
+    for (value[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "+-.", c) == null) return false;
+    }
+    return true;
+}
+
+fn validateFieldValue(value: []const u8) Error!void {
+    if (std.mem.trim(u8, value, " \t").len != value.len) return error.InvalidFrame;
+    // RFC 9114 §10.3: only characters in RFC 9110's field-content are valid.
+    for (value) |c| {
+        if (c != '\t' and std.ascii.isControl(c)) return error.InvalidFrame;
+    }
+}
+
+/// `headers` and `trailers` are request sections; `response` is a response
+/// header section.
+fn validateRegularField(field: QpackField, section: enum { headers, trailers, response }) Error!void {
+    if (field.name.len == 0) return error.InvalidFrame;
+    for (field.name) |c| {
+        if (!isTokenChar(c) or std.ascii.isUpper(c)) return error.InvalidFrame;
+    }
+
+    const forbidden = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
+    for (forbidden) |name| {
+        if (std.mem.eql(u8, field.name, name)) return error.InvalidFrame;
+    }
+    if (std.mem.eql(u8, field.name, "te") and
+        (section != .headers or !std.mem.eql(u8, field.value, "trailers")))
+        return error.InvalidFrame;
+}
+
+/// The status and fields of a final response — RFC 9114 §4.1, §4.2, §4.3.2.
+/// An interim (1xx) status is refused because no final response would follow
+/// it, and HTTP/3 has no 101 (§4.5).
+fn validateResponse(res: *const Response) Error!void {
+    if (res.status < 200 or res.status > 599) return error.InvalidResponse;
+    // `len` is a public field a handler can set directly. Check it before
+    // items(), whose assert ReleaseFast would turn into an optimizer hint.
+    if (res.headers.len > server_types.MAX_HEADERS) return error.BufferTooSmall;
+    for (res.headers.items()) |h| {
+        validateFieldValue(h.value) catch return error.InvalidResponse;
+        validateRegularField(.{ .name = h.name, .value = h.value }, .response) catch
+            return error.InvalidResponse;
+    }
+}
+
+/// The request a PUSH_PROMISE carries — RFC 9114 §4.2, §4.3.1, §4.6.
+/// `:scheme` and `:authority` have no PushPromise member, so they are accepted
+/// in `headers`, ahead of the regular fields. Their absence is not checked.
+fn validatePushPromise(p: *const PushPromise) Error!void {
+    // CONNECT takes no :path, so it cannot be promised in this form (§4.4).
+    if (!isToken(p.method) or std.mem.eql(u8, p.method, "CONNECT")) return error.InvalidPushPromise;
+    validateFieldValue(p.path) catch return error.InvalidPushPromise;
+    if (std.mem.indexOfAny(u8, p.path, " \t#") != null) return error.InvalidPushPromise;
+    if (!std.mem.startsWith(u8, p.path, "/") and
+        !(std.mem.eql(u8, p.path, "*") and std.mem.eql(u8, p.method, "OPTIONS")))
+        return error.InvalidPushPromise;
+
+    // See validateResponse: `len` is public, so check it before items().
+    if (p.headers.len > server_types.MAX_HEADERS) return error.BufferTooSmall;
+    var scheme: ?[]const u8 = null;
+    var authority: ?[]const u8 = null;
+    var regular = false;
+    for (p.headers.items()) |h| {
+        validateFieldValue(h.value) catch return error.InvalidPushPromise;
+        if (std.mem.startsWith(u8, h.name, ":")) {
+            const slot = if (std.mem.eql(u8, h.name, ":scheme"))
+                &scheme
+            else if (std.mem.eql(u8, h.name, ":authority"))
+                &authority
+            else
+                return error.InvalidPushPromise;
+            if (regular or slot.* != null) return error.InvalidPushPromise;
+            slot.* = h.value;
+        } else {
+            regular = true;
+            validateRegularField(.{ .name = h.name, .value = h.value }, .headers) catch
+                return error.InvalidPushPromise;
+            // A Host field must agree with :authority (§4.3.1).
+            if (authority) |a| {
+                if (std.mem.eql(u8, h.name, "host") and !std.mem.eql(u8, h.value, a))
+                    return error.InvalidPushPromise;
+            }
+        }
+    }
+    if (scheme) |v| {
+        if (!isScheme(v)) return error.InvalidPushPromise;
+    }
+    if (authority) |v| {
+        if (!validAuthority(v)) return error.InvalidPushPromise;
+    }
 }
 
 /// End offset of a frame payload that starts at `payload_start` in a buffer of
@@ -315,6 +521,9 @@ pub fn Connection(comptime cfg: Config) type {
         /// Unknown payloads are discarded as they arrive, so the caller never
         /// has to buffer one whole.
         control_skip_remaining: u64 = 0,
+        /// First error `processControlBytes` returned. The connection has to
+        /// close, so every later call returns it and applies nothing.
+        control_error: ?ControlError = null,
 
         /// Optional cumulative client-initiated bidirectional stream limit
         /// advertised by the transport. Update this when that limit increases.
@@ -374,8 +583,17 @@ pub fn Connection(comptime cfg: Config) type {
         /// as their bytes arrive and count as consumed.
         ///
         /// Returns the number of bytes consumed. Any error is a connection
-        /// error; close with `controlErrorCode(err)`.
+        /// error; close with `controlErrorCode(err)`. It is sticky: later
+        /// calls return the same error without reading `buf`.
         pub fn processControlBytes(self: *Self, buf: []const u8) ControlError!usize {
+            if (self.control_error) |err| return err;
+            return self.consumeControlFrames(buf) catch |err| {
+                self.control_error = err;
+                return err;
+            };
+        }
+
+        fn consumeControlFrames(self: *Self, buf: []const u8) ControlError!usize {
             var pos: usize = 0;
             while (pos < buf.len) {
                 // Discard the rest of an unknown frame's payload.
@@ -494,7 +712,7 @@ pub fn Connection(comptime cfg: Config) type {
                     const push_id = frame.parseCancelPush(payload) catch return error.InvalidFrame;
                     // A server receiving CANCEL_PUSH for a push ID it has not
                     // promised is H3_ID_ERROR — RFC 9114 §7.2.3. Every ID
-                    // below next_push_id has been allocated for a PUSH_PROMISE.
+                    // below next_push_id counts as allocated for a PUSH_PROMISE.
                     if (push_id >= self.next_push_id) return error.InvalidId;
                     // Future work: cancel the identified push stream.
                 },
@@ -578,21 +796,30 @@ pub fn Connection(comptime cfg: Config) type {
         ///                  Config.max_request_skipped_size.
         ///   InvalidHeaders  QPACK could not decompress a field section.
         ///                   Connection error QPACK_DECOMPRESSION_FAILED.
-        ///   InvalidFrame  invalid, repeated, or mismatched Content-Length,
-        ///                 or a pseudo-header or Content-Length in trailers.
+        ///   InvalidFrame  malformed request headers, trailers or Content-Length.
         ///                 Stream error H3_MESSAGE_ERROR.
         ///   TooManyHeaders / HeaderSectionTooLarge  decoded field limits.
         /// Field and body limits apply to the request stream. Use 431 or 413
         /// or reset with H3_EXCESSIVE_LOAD. For SkippedFramesTooLarge,
         /// close the connection with H3_EXCESSIVE_LOAD.
         ///
-        /// BufferTooSmall and PeerFieldSectionTooLarge are returned after
-        /// the handler runs. Do not process the request again.
+        /// BufferTooSmall, PeerFieldSectionTooLarge and InvalidResponse are
+        /// returned after the handler runs. Do not process the request again.
+        ///
+        /// InvalidResponse: the status is outside 200–599, a field name is not
+        /// a lowercase token, a value has leading or trailing space or tab or
+        /// a control other than an interior tab, or a connection-specific
+        /// field (including `te`) is present. Nothing is rewritten or dropped.
+        /// A push that buildPushPromise rejects is left out, and the response
+        /// is still written.
         ///
         /// out_buf: destination for response stream bytes.  Written in order:
         ///         PUSH_PROMISE frames (one per queued push, if any)
         ///         HEADERS frame (response headers)
         ///         DATA frame    (response body, omitted if empty)
+        ///
+        /// Read pushed IDs from the PUSH_PROMISE frames written: a push that
+        /// cannot be built hands its ID to the next one.
         ///
         /// handler: the protocol-agnostic handler to dispatch to.
         ///
@@ -612,65 +839,36 @@ pub fn Connection(comptime cfg: Config) type {
                 self.validateRequestTrailers(block) catch |err| {
                     // Errors decoding the initial headers or checking their
                     // field limits take precedence over the trailer error.
-                    _ = try self.decodeRequestFields(msg.headers);
+                    _ = try self.decodeRequestHeaders(msg.headers);
                     return err;
                 };
             }
-            const fields = try self.decodeRequestFields(msg.headers);
+            const fields = try self.decodeRequestHeaders(msg.headers);
 
-            // -- 3. Build Request from decoded pseudo-headers + regular headers
-            var req: Request = .{
-                .method = "",
-                .path = "",
-                .query = "",
-                .headers = .{},
-                .body = "",
-            };
-            var content_length: ?u64 = null;
-            for (fields) |f| {
-                if (std.mem.eql(u8, f.name, ":method")) {
-                    req.method = f.value;
-                } else if (std.mem.eql(u8, f.name, ":path")) {
-                    if (std.mem.indexOfScalar(u8, f.value, '?')) |q| {
-                        req.path = f.value[0..q];
-                        req.query = f.value[q + 1 ..];
-                    } else {
-                        req.path = f.value;
-                    }
-                } else if (!std.mem.startsWith(u8, f.name, ":")) {
-                    if (std.ascii.eqlIgnoreCase(f.name, "content-length")) {
-                        // RFC 9110 §8.6 permits rejecting duplicate values,
-                        // including identical values combined into one line.
-                        if (content_length != null or f.value.len == 0) return error.InvalidFrame;
-                        for (f.value) |c| {
-                            if (!std.ascii.isDigit(c)) return error.InvalidFrame;
-                        }
-                        content_length = std.fmt.parseInt(u64, f.value, 10) catch return error.InvalidFrame;
-                    }
-                    req.headers.add(f.name, f.value) catch return error.TooManyHeaders;
-                }
-                // :scheme, :authority — consumed by HTTP/3 framing, not passed to handler
-            }
-
-            // -- 4. Request body: every DATA payload, joined in order ---------
-            // CONNECT DATA carries tunnel bytes rather than content (§4.4).
-            if (content_length) |length| {
-                if (length != msg.body.len and !std.mem.eql(u8, req.method, "CONNECT"))
-                    return error.InvalidFrame;
-            }
-            req.body = msg.body;
+            // -- 3–4. Validate fields and attach the request body -----------
+            const req = try buildRequest(fields, msg.body);
 
             // -- 5. Dispatch to handler ---------------------------------------
             var res: Response = .{};
             handler(&req, &res);
+            // Checked before any push ID is taken or byte written.
+            try validateResponse(&res);
 
             // -- 6. Write response to out_buf ---------------------------------
             var out_pos: usize = 0;
 
             // 6a. PUSH_PROMISE frames (one per queued push).
+            // An error from here on returns no bytes, so nothing built below
+            // gets sent.
+            const next_push_id = self.next_push_id;
+            errdefer self.next_push_id = next_push_id;
             for (res.pushes()) |*p| {
                 if (self.allocatePushId()) |push_id| {
-                    const n = self.buildPushPromise(push_id, p, out_buf[out_pos..]) catch continue;
+                    const n = self.buildPushPromise(push_id, p, out_buf[out_pos..]) catch {
+                        // Not promised: leave the ID for the next push.
+                        self.next_push_id = push_id;
+                        continue;
+                    };
                     out_pos += n;
                 } else |_| {
                     // PushNotAllowed — skip silently.
@@ -690,10 +888,6 @@ pub fn Connection(comptime cfg: Config) type {
             enc_fields[enc_count] = .{ .name = ":status", .value = status_str };
             enc_count += 1;
 
-            // `len` is a public field a handler can set directly. Check it
-            // before items(), whose assert ReleaseFast would turn into an
-            // optimizer hint that drops the per-field bound below.
-            if (res.headers.len > server_types.MAX_HEADERS) return error.BufferTooSmall;
             for (res.headers.items()) |h| {
                 if (enc_count >= enc_fields.len) return error.BufferTooSmall;
                 enc_fields[enc_count] = .{ .name = h.name, .value = h.value };
@@ -736,10 +930,23 @@ pub fn Connection(comptime cfg: Config) type {
             return fields;
         }
 
+        fn decodeRequestHeaders(self: *Self, block: []const u8) Error![]const QpackField {
+            const fields = try self.decodeRequestFields(block);
+            if (fields.len > server_types.MAX_HEADERS) {
+                var regular_count: usize = 0;
+                for (fields) |field| {
+                    if (!std.mem.startsWith(u8, field.name, ":")) regular_count += 1;
+                }
+                if (regular_count > server_types.MAX_HEADERS) return error.TooManyHeaders;
+            }
+            return fields;
+        }
+
         fn validateRequestTrailers(self: *Self, block: []const u8) Error!void {
             for (try self.decodeRequestFields(block)) |f| {
-                if (std.mem.startsWith(u8, f.name, ":") or std.ascii.eqlIgnoreCase(f.name, "content-length"))
-                    return error.InvalidFrame;
+                try validateFieldValue(f.value);
+                try validateRegularField(f, .trailers);
+                if (std.mem.eql(u8, f.name, "content-length")) return error.InvalidFrame;
             }
         }
 
@@ -863,6 +1070,12 @@ pub fn Connection(comptime cfg: Config) type {
         ///
         /// Encodes the push's :method, :path, and extra headers via QPACK
         /// (static-only).  Returns bytes written.
+        ///
+        /// Returns error.InvalidPushPromise, writing nothing, if the method is
+        /// not a token or is CONNECT, the path does not start with "/" (or is
+        /// not "*" for OPTIONS), or a header would make the request malformed.
+        /// `headers` may start with `:scheme` and `:authority`; a conforming
+        /// promise needs both (RFC 9114 §4.3.1, §4.6), which is not enforced.
         pub fn buildPushPromise(
             self: *const Self,
             push_id: u64,
@@ -873,12 +1086,12 @@ pub fn Connection(comptime cfg: Config) type {
             var enc_count: usize = 0;
             var enc_buf: [4096]u8 = undefined;
 
+            try validatePushPromise(p);
+
             enc_fields[enc_count] = .{ .name = ":method", .value = p.method };
             enc_count += 1;
             enc_fields[enc_count] = .{ .name = ":path", .value = p.path };
             enc_count += 1;
-            // See processRequest: `len` is public, so check it before items().
-            if (p.headers.len > server_types.MAX_HEADERS) return error.BufferTooSmall;
             for (p.headers.items()) |h| {
                 if (enc_count >= enc_fields.len) return error.BufferTooSmall;
                 enc_fields[enc_count] = .{ .name = h.name, .value = h.value };
@@ -1357,6 +1570,83 @@ test "control stream: CANCEL_PUSH for an unpromised push ID is H3_ID_ERROR (§7.
     try std.testing.expectError(error.InvalidId, conn.processControlBytes(bad.bytes()));
 }
 
+/// A connection that has received SETTINGS and MAX_PUSH_ID 10.
+fn pushEnabledConn() !DefaultConn {
+    var conn: DefaultConn = .{};
+    var w: ControlWire = .{};
+    try w.settings(.{});
+    try w.raw(frame.FrameType.max_push_id, &.{10});
+    _ = try conn.processControlBytes(w.bytes());
+    return conn;
+}
+
+fn expectCancelPush(conn: *DefaultConn, push_id: u8, accepted: bool) !void {
+    var w: ControlWire = .{};
+    try w.raw(frame.FrameType.cancel_push, &.{push_id});
+    if (accepted) {
+        try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
+    } else {
+        try std.testing.expectError(error.InvalidId, conn.processControlBytes(w.bytes()));
+    }
+}
+
+fn oversizedThenSmallPushHandler(req: *const Request, res: *Response) void {
+    _ = req;
+    res.status = 200;
+    res.body = "main";
+    _ = res.addPush("GET", "/" ++ @as([200]u8, @splat('a'))) catch unreachable;
+    _ = res.addPush("GET", "/b") catch unreachable;
+}
+
+test "control stream: CANCEL_PUSH is accepted for an ID from allocatePushId alone" {
+    var conn = try pushEnabledConn();
+    try std.testing.expectEqual(@as(u64, 0), try conn.allocatePushId());
+    try expectCancelPush(&conn, 0, true);
+}
+
+test "processRequest: a push that cannot be promised does not use up a push ID" {
+    var conn = try pushEnabledConn();
+    conn.peer_settings.max_field_section_size = 150;
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [1024]u8 = undefined;
+    _ = try conn.processRequest(in_buf[0..in_len], &out_buf, oversizedThenSmallPushHandler);
+
+    // Only the second push was promised, with ID 0.
+    try std.testing.expectEqual(@as(u64, 1), conn.next_push_id);
+    try expectCancelPush(&conn, 0, true);
+    try expectCancelPush(&conn, 1, false);
+}
+
+test "processRequest: promises in a failed response are not counted as sent" {
+    var conn = try pushEnabledConn();
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    // Room for the PUSH_PROMISE but not for the response after it.
+    const promise: PushPromise = .{ .method = "GET", .path = "/style.css", .headers = .{} };
+    var out_buf: [128]u8 = undefined;
+    const promise_len = try conn.buildPushPromise(0, &promise, &out_buf);
+    try std.testing.expectError(
+        error.BufferTooSmall,
+        conn.processRequest(in_buf[0..in_len], out_buf[0..promise_len], pushHandler),
+    );
+    try std.testing.expectEqual(@as(u64, 0), conn.next_push_id);
+    try expectCancelPush(&conn, 0, false);
+}
+
+test "control stream: an error is sticky and later frames are not applied" {
+    var conn = try pushEnabledConn();
+    var bad: ControlWire = .{};
+    try bad.raw(frame.FrameType.max_push_id, &.{9});
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(bad.bytes()));
+
+    var good: ControlWire = .{};
+    try good.raw(frame.FrameType.max_push_id, &.{20});
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(good.bytes()));
+    try std.testing.expectError(error.InvalidId, conn.processControlBytes(""));
+    try std.testing.expectEqual(@as(?u64, 10), conn.max_push_id);
+}
+
 test "control stream: single-varint payload with trailing bytes is H3_FRAME_ERROR (§7.1)" {
     const types = [_]u64{ frame.FrameType.goaway, frame.FrameType.cancel_push, frame.FrameType.max_push_id };
     for (types) |t| {
@@ -1790,16 +2080,14 @@ test "Connection.allocatePushId: no push IDs at or above the client's GOAWAY (§
 
 // ---- Regression tests: request header overflow (#4) -----------------------
 
-/// Build a request stream (HEADERS frame only) with :method, :path and
+/// Build a request stream (HEADERS frame only) with the request pseudo-headers and
 /// `n_regular` regular header fields named "x-h<i>".
 fn buildRequestWithHeaders(n_regular: usize, buf: []u8) !usize {
     var names: [server_types.MAX_HEADERS + 8][8]u8 = undefined;
     var fields_buf: [server_types.MAX_HEADERS + 8]QpackField = undefined;
-    var fc: usize = 0;
-    fields_buf[fc] = .{ .name = ":method", .value = "GET" };
-    fc += 1;
-    fields_buf[fc] = .{ .name = ":path", .value = "/" };
-    fc += 1;
+    const pseudo = requestFields();
+    fields_buf[0..pseudo.len].* = pseudo;
+    var fc: usize = pseudo.len;
     for (0..n_regular) |i| {
         const name = try std.fmt.bufPrint(&names[i], "x-h{d}", .{i});
         fields_buf[fc] = .{ .name = name, .value = "v" };
@@ -1825,8 +2113,8 @@ const HeaderCountHandler = struct {
 };
 
 test "Connection.processRequest: 65 regular request headers returns TooManyHeaders (#4)" {
-    // Raise max_header_fields so the QPACK decoder accepts all 67 fields and
-    // the overflow is caught when building Request.headers.
+    // The 4 pseudo-headers and 65 regular fields exceed the decoder's
+    // 68-field cap.
     var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
     var in_buf: [2048]u8 = undefined;
     const in_len = try buildRequestWithHeaders(server_types.MAX_HEADERS + 1, &in_buf);
@@ -1871,11 +2159,11 @@ test "Connection.processRequest: 65 request headers with default config returns 
 // ---- Regression tests: QPACK and header-limit cleanups (#31) --------------
 
 test "Connection.processRequest: one field over max_header_fields returns TooManyHeaders (#31)" {
-    // 2 pseudo-headers + 63 regular = 65 field lines, one more than the
+    // 4 pseudo-headers + 61 regular = 65 field lines, one more than the
     // default max_header_fields. This used to surface as InvalidHeaders.
     var conn: DefaultConn = .{};
     var in_buf: [2048]u8 = undefined;
-    const in_len = try buildRequestWithHeaders(63, &in_buf);
+    const in_len = try buildRequestWithHeaders(61, &in_buf);
     var out_buf: [512]u8 = undefined;
 
     HeaderCountHandler.calls = 0;
@@ -1886,9 +2174,9 @@ test "Connection.processRequest: one field over max_header_fields returns TooMan
     try std.testing.expectEqual(@as(usize, 0), HeaderCountHandler.calls);
 
     // 64 field lines fit.
-    const ok_len = try buildRequestWithHeaders(62, &in_buf);
+    const ok_len = try buildRequestWithHeaders(60, &in_buf);
     _ = try conn.processRequest(in_buf[0..ok_len], &out_buf, HeaderCountHandler.h);
-    try std.testing.expectEqual(@as(usize, 62), HeaderCountHandler.header_count);
+    try std.testing.expectEqual(@as(usize, 60), HeaderCountHandler.header_count);
 }
 
 test "Connection.processRequest: malformed header block still returns InvalidHeaders (#31)" {
@@ -2708,6 +2996,307 @@ fn requestFields() [4]QpackField {
     };
 }
 
+test "request validation #12: requires scheme before dispatch" {
+    const fields = requestFields();
+    try expectRequestFields(&(fields[0..2].* ++ fields[3..4].*), null, false);
+    try expectRequestFields(&fields, null, true);
+}
+
+fn expectRequestFields(headers: []const QpackField, trailers: ?[]const QpackField, valid: bool) !void {
+    var conn: DefaultConn = .{};
+    var in_buf: [512]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addFields(headers);
+    if (trailers) |fields| try w.addFields(fields);
+    FieldSectionHandler.calls = 0;
+    const result = conn.processRequest(w.bytes(), &out_buf, countingOkHandler);
+    if (valid) {
+        _ = try result;
+        return std.testing.expectEqual(@as(usize, 1), FieldSectionHandler.calls);
+    }
+    try std.testing.expectEqual(@as(usize, 0), FieldSectionHandler.calls);
+    try expectRequestError(error.InvalidFrame, .message_error, result);
+}
+
+fn expectRequestError(expected: Error, code: H3Error, result: Error!usize) !void {
+    try std.testing.expectError(expected, result);
+    if (result) |_| unreachable else |err| {
+        try std.testing.expectEqual(code, requestErrorCode(err));
+    }
+}
+
+test "request validation #12: requires method and nonempty path" {
+    const fields = requestFields();
+    try expectRequestFields(fields[1..], null, false);
+    try expectRequestFields(&(fields[0..1].* ++ fields[2..].*), null, false);
+    var empty_path = fields;
+    empty_path[1].value = "";
+    try expectRequestFields(&empty_path, null, false);
+    try expectRequestFields(&fields, null, true);
+}
+
+test "request validation #12: pseudo-header values" {
+    const Case = struct { index: usize, value: []const u8, valid: bool };
+    for ([_]Case{
+        .{ .index = 0, .value = "", .valid = false },
+        .{ .index = 0, .value = "GET /x", .valid = false },
+        .{ .index = 0, .value = "M-SEARCH", .valid = true },
+        .{ .index = 1, .value = "x", .valid = false },
+        .{ .index = 1, .value = "?q", .valid = false },
+        .{ .index = 1, .value = "*", .valid = false },
+        .{ .index = 1, .value = "/a|b?x=@", .valid = true },
+        .{ .index = 2, .value = "", .valid = false },
+        .{ .index = 2, .value = "https:", .valid = false },
+        .{ .index = 2, .value = "1http", .valid = false },
+        .{ .index = 2, .value = "HTTPS", .valid = true },
+        .{ .index = 2, .value = "coap+tcp", .valid = true },
+        .{ .index = 3, .value = "user@host", .valid = false },
+        .{ .index = 3, .value = "host/x", .valid = false },
+        .{ .index = 3, .value = "[::1]:443", .valid = true },
+    }) |case| {
+        var fields = requestFields();
+        fields[case.index].value = case.value;
+        try expectRequestFields(&fields, null, case.valid);
+    }
+    var options = requestFields();
+    options[0].value = "OPTIONS";
+    options[1].value = "*";
+    try expectRequestFields(&options, null, true);
+    var upper = requestFields();
+    upper[2].value = "HTTPS";
+    try expectRequestFields(upper[0..3], null, false);
+}
+
+test "request validation #12: path characters for HTTP and other schemes" {
+    for ([_][]const u8{ "https", "urn" }) |scheme| {
+        var fields = requestFields();
+        fields[2].value = scheme;
+        for ([_][]const u8{ "/a b", "/a\tb", "/a#b", "" }) |path| {
+            fields[1].value = path;
+            try expectRequestFields(&fields, null, false);
+        }
+        fields[1].value = "/a|\"é\"?x=@";
+        try expectRequestFields(&fields, null, true);
+    }
+}
+
+test "request validation #12: path and authority syntax for other schemes" {
+    var fields = requestFields();
+    fields[2].value = "foo";
+    for ([_][]const u8{ "@other/", "admin", "?q", "*" }) |path| {
+        fields[1].value = path;
+        try expectRequestFields(&fields, null, false);
+    }
+    fields[0].value = "OPTIONS";
+    try expectRequestFields(&fields, null, true);
+
+    fields[0].value = "GET";
+    fields[1].value = "/admin?q";
+    try expectRequestFields(&fields, null, true);
+    try expectRequestFields(fields[0..3], null, true);
+    fields[2].value = "coap+tcp";
+    try expectRequestFields(&fields, null, true);
+    for ([_][]const u8{ "a b", "a\tb", "a/b", "a?b", "a#b", "a\\b" }) |authority| {
+        fields[3].value = authority;
+        try expectRequestFields(&fields, null, false);
+    }
+    fields[3].value = "user@host";
+    try expectRequestFields(&fields, null, true);
+}
+
+test "request validation #12: invalid CONNECT authority values" {
+    var fields = [_]QpackField{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "[::1]:443" },
+    };
+    try expectRequestFields(&fields, null, true);
+    for ([_][]const u8{ "a b:443", "a\tb:443", "a/b:443", "a?b:443", "a#b:443", "a\\b:443", "user@host:443", ":443", ":" }) |authority| {
+        fields[1].value = authority;
+        try expectRequestFields(&fields, null, false);
+    }
+}
+
+test "request validation #12: Host fallback uses HTTP authority value rules" {
+    for ([_][]const u8{ "http", "https" }) |scheme| {
+        var fields = requestFields();
+        fields[2].value = scheme;
+        for ([_][]const u8{ "a b", "a\tb", "a/b", "a?b", "a#b", "user@host", "a\\b", "", ":443", ":" }) |value| {
+            fields[3] = .{ .name = ":authority", .value = value };
+            try expectRequestFields(&fields, null, false);
+            fields[3].name = "host";
+            try expectRequestFields(&fields, null, false);
+        }
+        fields[3].value = "[::1]:443";
+        try expectRequestFields(&fields, null, true);
+    }
+}
+
+test "request validation #12: rejects repeated, unknown, response and late pseudo-headers" {
+    const fields = requestFields();
+    for (fields) |field| {
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+    }
+    for ([_][]const u8{ ":unknown", ":status", ":protocol" }) |name| {
+        try expectRequestFields(&(fields ++ [1]QpackField{.{ .name = name, .value = "value" }}), null, false);
+    }
+    const regular = [_]QpackField{.{ .name = "x-test", .value = "value" }};
+    try expectRequestFields(&(fields[0..3].* ++ regular ++ fields[3..].*), null, false);
+    try expectRequestFields(&(fields ++ regular), null, true);
+}
+
+test "request validation #12: CONNECT requires authority and omits scheme and path" {
+    const fields = [_]QpackField{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "host:443" },
+    };
+    try expectRequestFields(fields[0..1], null, false);
+    try expectRequestFields(&(fields[0..1].* ++ [1]QpackField{.{ .name = ":authority", .value = "" }}), null, false);
+    for ([_]QpackField{
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+    }) |field| {
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+    }
+    try expectRequestFields(&fields, null, true);
+}
+
+test "request validation #12: http and https require matching nonempty authority or Host" {
+    for ([_][]const u8{ "http", "https" }) |scheme| {
+        var fields = requestFields();
+        fields[2].value = scheme;
+        const host = [_]QpackField{.{ .name = "host", .value = "host" }};
+        const other_host = [_]QpackField{.{ .name = "host", .value = "other" }};
+        const empty_host = [_]QpackField{.{ .name = "host", .value = "" }};
+        try expectRequestFields(fields[0..3], null, false);
+        try expectRequestFields(&(fields ++ other_host), null, false);
+        try expectRequestFields(&(fields ++ empty_host), null, false);
+        try expectRequestFields(&(fields[0..3].* ++ empty_host), null, false);
+        try expectRequestFields(&(fields[0..3].* ++ host), null, true);
+        try expectRequestFields(&(fields ++ host), null, true);
+        try expectRequestFields(&fields, null, true);
+        fields[3].value = "";
+        try expectRequestFields(&(fields ++ host), null, false);
+        try expectRequestFields(&fields, null, false);
+    }
+    var other_scheme = requestFields();
+    other_scheme[2].value = "urn";
+    try expectRequestFields(other_scheme[0..3], null, true);
+}
+
+test "request validation #12: field names and values in headers and trailers" {
+    const fields = requestFields();
+    for ([_]QpackField{
+        .{ .name = "X-Test", .value = "value" },
+        .{ .name = "x test", .value = "value" },
+        .{ .name = "", .value = "value" },
+        .{ .name = "x-test", .value = " value" },
+        .{ .name = "x-test", .value = "value " },
+        .{ .name = "x-test", .value = "\tvalue" },
+        .{ .name = "x-test", .value = "value\t" },
+    }) |field| {
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+        try expectRequestFields(&fields, &.{field}, false);
+    }
+    for (0..128) |byte| {
+        const c: u8 = @intCast(byte);
+        if (c == '\t' or (c >= 0x20 and c != 0x7f)) continue;
+        const value = [_]u8{ 'a', c, 'b' };
+        const field: QpackField = .{ .name = "x-test", .value = &value };
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+        try expectRequestFields(&fields, &.{field}, false);
+    }
+    var bad_pseudo = fields;
+    bad_pseudo[1].value = "/bad\nvalue";
+    try expectRequestFields(&bad_pseudo, null, false);
+    const valid = [_]QpackField{ .{ .name = "x_test~", .value = "a \tb\x80" }, .{ .name = "x-empty", .value = "" } };
+    try expectRequestFields(&(fields ++ valid), &valid, true);
+}
+
+test "request validation #12: connection fields and TE in headers and trailers" {
+    const fields = requestFields();
+    for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te" }) |name| {
+        const field: QpackField = .{ .name = name, .value = "gzip" };
+        try expectRequestFields(&(fields ++ [1]QpackField{field}), null, false);
+        try expectRequestFields(&fields, &.{field}, false);
+    }
+    const te = [_]QpackField{.{ .name = "te", .value = "trailers" }};
+    try expectRequestFields(&(fields ++ te), null, true);
+    try expectRequestFields(&fields, &te, false);
+    try expectRequestFields(&(fields ++ [1]QpackField{.{ .name = "te", .value = "trailers, gzip" }}), null, false);
+}
+
+test "request validation #12: handler sees scheme and authority" {
+    const Capture = struct {
+        var scheme: ?[]const u8 = null;
+        var authority: ?[]const u8 = null;
+        fn handle(req: *const Request, _: *Response) void {
+            scheme = req.scheme;
+            authority = req.authority;
+        }
+    };
+    const fields = requestFields();
+    var conn: DefaultConn = .{};
+    var in_buf: [256]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    var w: FrameWriter = .{ .buf = &in_buf };
+    try w.addFields(&fields);
+    _ = try conn.processRequest(w.bytes(), &out_buf, Capture.handle);
+    try std.testing.expectEqualStrings("https", Capture.scheme.?);
+    try std.testing.expectEqualStrings("host", Capture.authority.?);
+
+    w.pos = 0;
+    try w.addFields(&(fields[0..3].* ++ [1]QpackField{.{ .name = "host", .value = "fallback" }}));
+    _ = try conn.processRequest(w.bytes(), &out_buf, Capture.handle);
+    try std.testing.expectEqualStrings("https", Capture.scheme.?);
+    try std.testing.expectEqualStrings("fallback", Capture.authority.?);
+
+    w.pos = 0;
+    try w.addFields(&.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "host:443" } });
+    _ = try conn.processRequest(w.bytes(), &out_buf, Capture.handle);
+    try std.testing.expectEqual(@as(?[]const u8, null), Capture.scheme);
+    try std.testing.expectEqualStrings("host:443", Capture.authority.?);
+}
+
+test "request validation #12: field limits precede malformed fields" {
+    const fields = requestFields();
+    const malformed = [_]QpackField{.{ .name = "connection", .value = "close" }};
+    var in_buf: [2048]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
+    var w: FrameWriter = .{ .buf = &in_buf };
+    conn.init(.{ .max_field_section_size = fieldSectionSize(&fields) });
+    try w.addFields(&(fields ++ malformed));
+    FieldSectionHandler.calls = 0;
+    try expectRequestError(error.HeaderSectionTooLarge, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+
+    w.pos = 0;
+    try w.addFields(&fields);
+    const large_trailers = malformed ++ [3]QpackField{
+        .{ .name = "x-checksum", .value = "abc123" },
+        .{ .name = "x-request-id", .value = "123456" },
+        .{ .name = "x-test", .value = "value" },
+    };
+    try w.addFields(&large_trailers);
+    try expectRequestError(error.HeaderSectionTooLarge, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+
+    w.pos = 0;
+    conn.init(.{});
+    var too_many: [server_types.MAX_HEADERS]QpackField = undefined;
+    @memset(&too_many, .{ .name = "age", .value = "0" });
+    try w.addFields(&(fields ++ malformed ++ too_many));
+    try w.addFields(&malformed);
+    try expectRequestError(error.TooManyHeaders, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+    // 68 fields decode, so the regular field limit is what rejects these.
+    for ([_]bool{ false, true }) |with_trailers| {
+        w.pos = 0;
+        try w.addFields(&(fields[0..3].* ++ malformed ++ too_many));
+        if (with_trailers) try w.addFields(&malformed);
+        try expectRequestError(error.TooManyHeaders, .excessive_load, conn.processRequest(w.bytes(), &out_buf, countingOkHandler));
+    }
+    try std.testing.expectEqual(@as(usize, 0), FieldSectionHandler.calls);
+}
+
 test "fieldSectionSize: name + value + 32 per field (RFC 9114 §4.2.2)" {
     const f = requestFields();
     // 7+3, 5+1, 7+5, 10+4 = 42, plus 4 * 32.
@@ -2767,4 +3356,156 @@ test "Connection.buildPushPromise: respects peer max_field_section_size (#5)" {
     _ = try conn.buildPushPromise(0, &p, &buf);
     conn.peer_settings.max_field_section_size = 80;
     try std.testing.expectError(error.PeerFieldSectionTooLarge, conn.buildPushPromise(0, &p, &buf));
+}
+
+// ---- Response and push promise validation (#13) ----------------------------
+
+const ResponseCase = struct {
+    var status: u16 = 200;
+    var field: ?server_types.HeaderField = null;
+
+    fn handler(_: *const Request, res: *Response) void {
+        res.status = status;
+        if (field) |f| res.headers.add(f.name, f.value) catch unreachable;
+        _ = res.addPush("GET", "/style.css") catch unreachable;
+    }
+};
+
+fn expectResponse(status: u16, field: ?server_types.HeaderField, valid: bool) !void {
+    ResponseCase.status = status;
+    ResponseCase.field = field;
+    var conn = try pushEnabledConn();
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [512]u8 = undefined;
+    const result = conn.processRequest(in_buf[0..in_len], &out_buf, ResponseCase.handler);
+    if (valid) {
+        _ = try result;
+        return std.testing.expectEqual(@as(u64, 1), conn.next_push_id);
+    }
+    try expectRequestError(error.InvalidResponse, .internal_error, result);
+    // No push ID was used, and the connection still serves requests.
+    try std.testing.expectEqual(@as(u64, 0), conn.next_push_id);
+    _ = try conn.processRequest(in_buf[0..in_len], &out_buf, pushHandler);
+    try std.testing.expectEqual(@as(u64, 1), conn.next_push_id);
+}
+
+test "response validation #13: status must be a final status" {
+    for ([_]u16{ 0, 99, 100, 101, 103, 199, 600, 999, 1000, 65535 }) |status|
+        try expectResponse(status, null, false);
+    for ([_]u16{ 200, 204, 304, 599 }) |status| try expectResponse(status, null, true);
+}
+
+test "response validation #13: field names and values" {
+    for ([_]server_types.HeaderField{
+        .{ .name = "Content-Type", .value = "text/plain" },
+        .{ .name = "", .value = "v" },
+        .{ .name = "x test", .value = "v" },
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "x-test", .value = " v" },
+        .{ .name = "x-test", .value = "v\t" },
+        .{ .name = "x-test", .value = "a\r\nb" },
+        .{ .name = "x-test", .value = "a\x00b" },
+        .{ .name = "x-test", .value = "a\x7fb" },
+    }) |field| try expectResponse(200, field, false);
+    try expectResponse(200, .{ .name = "x-test", .value = "a \tb\x80" }, true);
+    try expectResponse(200, .{ .name = "x-empty", .value = "" }, true);
+}
+
+test "response validation #13: connection-specific fields" {
+    for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te" }) |name|
+        try expectResponse(200, .{ .name = name, .value = "trailers" }, false);
+}
+
+fn expectPush(method: []const u8, path: []const u8, fields: []const server_types.HeaderField, valid: bool) !void {
+    var conn = try pushEnabledConn();
+    var p: PushPromise = .{ .method = method, .path = path, .headers = .{} };
+    for (fields) |f| try p.headers.add(f.name, f.value);
+    var buf: [512]u8 = undefined;
+    const result = conn.buildPushPromise(0, &p, &buf);
+    if (valid) {
+        _ = try result;
+    } else {
+        try std.testing.expectError(error.InvalidPushPromise, result);
+    }
+}
+
+test "push promise validation #13: method and path" {
+    for ([_][2][]const u8{
+        .{ "", "/" },
+        .{ "GE T", "/" },
+        .{ "CONNECT", "/" },
+        .{ "GET", "" },
+        .{ "GET", "a" },
+        .{ "GET", "*" },
+        .{ "GET", "/a b" },
+        .{ "GET", "/a\tb" },
+        .{ "GET", "/a#b" },
+        .{ "GET", "/a\r\nb" },
+    }) |case| try expectPush(case[0], case[1], &.{}, false);
+    try expectPush("HEAD", "/a?b=1", &.{}, true);
+    try expectPush("OPTIONS", "*", &.{}, true);
+}
+
+test "push promise validation #13: regular fields" {
+    for ([_]server_types.HeaderField{
+        .{ .name = "Accept", .value = "*/*" },
+        .{ .name = "x test", .value = "v" },
+        .{ .name = "x-test", .value = "v " },
+        .{ .name = "x-test", .value = "a\nb" },
+        .{ .name = "connection", .value = "close" },
+        .{ .name = "keep-alive", .value = "1" },
+        .{ .name = "proxy-connection", .value = "close" },
+        .{ .name = "transfer-encoding", .value = "chunked" },
+        .{ .name = "upgrade", .value = "h2c" },
+        .{ .name = "te", .value = "gzip" },
+    }) |field| try expectPush("GET", "/", &.{field}, false);
+    try expectPush("GET", "/", &.{ .{ .name = "te", .value = "trailers" }, .{ .name = "accept", .value = "*/*" } }, true);
+}
+
+test "push promise validation #13: :scheme and :authority" {
+    const scheme: server_types.HeaderField = .{ .name = ":scheme", .value = "https" };
+    const authority: server_types.HeaderField = .{ .name = ":authority", .value = "host" };
+    const host: server_types.HeaderField = .{ .name = "host", .value = "host" };
+    try expectPush("GET", "/", &.{ scheme, authority, host }, true);
+    for ([_][]const server_types.HeaderField{
+        &.{.{ .name = ":method", .value = "GET" }},
+        &.{.{ .name = ":path", .value = "/" }},
+        &.{.{ .name = ":status", .value = "200" }},
+        &.{ scheme, scheme },
+        &.{ authority, authority },
+        &.{ host, scheme },
+        &.{ host, authority },
+        &.{.{ .name = ":scheme", .value = "1http" }},
+        &.{.{ .name = ":authority", .value = "" }},
+        &.{.{ .name = ":authority", .value = "user@host" }},
+        &.{.{ .name = ":authority", .value = "host/x" }},
+        &.{ authority, .{ .name = "host", .value = "other" } },
+    }) |fields| try expectPush("GET", "/", fields, false);
+}
+
+fn invalidThenValidPushHandler(_: *const Request, res: *Response) void {
+    const bad = res.addPush("GET", "/a") catch unreachable;
+    bad.headers.add("Accept", "*/*") catch unreachable;
+    _ = res.addPush("GET", "/b") catch unreachable;
+}
+
+test "push promise validation #13: processRequest leaves out an invalid push" {
+    var conn = try pushEnabledConn();
+    var in_buf: [256]u8 = undefined;
+    const in_len = try buildRequestStream("GET", "/", "", &in_buf);
+    var out_buf: [512]u8 = undefined;
+    const out_len = try conn.processRequest(in_buf[0..in_len], &out_buf, invalidThenValidPushHandler);
+
+    const hdr = try frame.parseHeader(out_buf[0..out_len]);
+    const end = hdr.header_len + @as(usize, @intCast(hdr.payload_len));
+    const promise = try push_mod.parsePushPromise(out_buf[hdr.header_len..end]);
+    try std.testing.expectEqual(@as(u64, 0), promise.push_id);
+    var fields: [8]QpackField = undefined;
+    var strings: [128]u8 = undefined;
+    const count = try qpack_dec.decode(promise.header_block, &fields, &strings, null);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqualStrings("/b", fields[1].value);
+    try std.testing.expectEqual(frame.FrameType.headers, (try frame.parseHeader(out_buf[end..out_len])).frame_type);
+    try std.testing.expectEqual(@as(u64, 1), conn.next_push_id);
 }

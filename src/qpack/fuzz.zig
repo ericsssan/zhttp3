@@ -13,6 +13,9 @@
 //     that applies seeded random mutations to the same corpus, biased towards
 //     the multi-byte integers that caused #2. It runs in every CI build.
 //
+// The round-trip targets check that what an encoder writes decodes back to the
+// same thing.
+//
 // Besides "no panic", parseAll checks that a dynamic name reference inserts
 // the referenced name (#3), and checks Required Insert Count decoding and
 // blocked-stream detection against an independent reference (#7).
@@ -23,6 +26,8 @@ const encoder_stream = @import("encoder_stream.zig");
 const int = @import("int.zig");
 const string = @import("string.zig");
 const huffman = @import("huffman.zig");
+const encoder = @import("encoder.zig");
+const static_table = @import("static_table.zig");
 const DynamicTable = @import("dynamic_table.zig").DynamicTable;
 const Field = @import("types.zig").Field;
 
@@ -171,6 +176,9 @@ const seeds = [_][]const u8{
     &.{ 0x3f, 0xbd, 0x01, 0xc0, 0x0f, 'w', 'w', 'w', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 0xc1, 0x0c, '/', 's', 'a', 'm', 'p', 'l', 'e', '/', 'p', 'a', 't', 'h', 0x81, 0x01, 'x' },
     // Encoder stream: insert with literal name.
     &.{ 0x4a, 'c', 'u', 's', 't', 'o', 'm', '-', 'k', 'e', 'y', 0x0c, 'c', 'u', 's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e' },
+    // RFC 9204 B.2 to B.5 encoder stream: B.2 as above, a literal-name insert
+    // (B.3), a duplicate (B.4) and an insert that evicts (B.5).
+    &.{ 0x3f, 0xbd, 0x01, 0xc0, 0x0f, 'w', 'w', 'w', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 0xc1, 0x0c, '/', 's', 'a', 'm', 'p', 'l', 'e', '/', 'p', 'a', 't', 'h', 0x4a, 'c', 'u', 's', 't', 'o', 'm', '-', 'k', 'e', 'y', 0x0c, 'c', 'u', 's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e', 0x02, 0x81, 0x0d, 'c', 'u', 's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e', '2' },
     // #2 PoC: static name ref with a value length of 2^64 - 1.
     &.{ 0x00, 0x00, 0x51, 0x7f, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 },
     // #2 PoC: encoder stream insert with static name index 190.
@@ -184,16 +192,18 @@ const seeds = [_][]const u8{
     &.{ 0x3f, 0x45, 0x44, 'a', 'a', 'a', 'a', 0x00, 0x44, 'b', 'b', 'b', 'b', 0x00, 0x80, 0x01, 'x' },
 };
 
-/// `seeds` in the format `std.testing.Smith.slice` reads when the fuzz test
-/// runs without the fuzzer: a little-endian u32 length, then the bytes.
-const smith_corpus = blk: {
-    var out: [seeds.len][]const u8 = undefined;
-    for (seeds, 0..) |s, i| {
+/// Seeds in the format `std.testing.Smith.slice` reads when a fuzz test runs
+/// without the fuzzer: a little-endian u32 length, then the bytes.
+fn smithCorpus(comptime inputs: []const []const u8) [inputs.len][]const u8 {
+    var out: [inputs.len][]const u8 = undefined;
+    for (inputs, 0..) |s, i| {
         const encoded = std.mem.toBytes(std.mem.nativeToLittle(u32, s.len)) ++ s[0..s.len].*;
         out[i] = &encoded;
     }
-    break :blk out;
-};
+    return out;
+}
+
+const smith_corpus = smithCorpus(&seeds);
 
 fn fuzzOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
@@ -203,6 +213,124 @@ fn fuzzOne(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "fuzz: QPACK parsers never panic" {
     try std.testing.fuzz({}, fuzzOne, .{ .corpus = &smith_corpus });
+}
+
+/// Huffman, string and integer round trips: decode(encode(x)) == x, and for
+/// Huffman also encode(decode(x)) == x, since each string has one valid coding.
+fn checkPrimitiveRoundTrips(input: []const u8) !void {
+    const str = input[0..@min(input.len, 256)];
+    var coded: [1100]u8 = undefined;
+    var plain: [1100]u8 = undefined;
+
+    const coded_len = try huffman.encode(str, &coded);
+    try std.testing.expectEqual(huffman.encodedLen(str), coded_len);
+    const plain_len = try huffman.decode(coded[0..coded_len], &plain);
+    try std.testing.expectEqualSlices(u8, str, plain[0..plain_len]);
+
+    if (huffman.decode(str, &plain)) |n| {
+        const m = try huffman.encode(plain[0..n], &coded);
+        try std.testing.expectEqualSlices(u8, str, coded[0..m]);
+    } else |_| {}
+
+    const string_len = try string.encode(str, &coded);
+    const decoded = try string.decode(coded[0..string_len], &plain);
+    try std.testing.expectEqual(string_len, decoded.consumed);
+    try std.testing.expectEqualSlices(u8, str, decoded.value);
+
+    var word: [8]u8 = @splat(0);
+    @memcpy(word[0..@min(input.len, 8)], input[0..@min(input.len, 8)]);
+    const value = std.mem.readInt(u64, &word, .little);
+    inline for (1..9) |prefix| {
+        const n = try int.encode(&coded, prefix, value);
+        const r = try int.decode(coded[0..n], prefix);
+        try std.testing.expectEqual(value, r.value);
+        try std.testing.expectEqual(n, r.consumed);
+    }
+}
+
+/// Split `input` into header fields. Each starts with a selector byte that
+/// takes the name, and optionally the value, from the static table or from the
+/// input, so that every encoder representation is reachable. Returns the number
+/// of fields, and in `insert` which of them to add to the dynamic table.
+fn buildFields(input: []const u8, out: []Field, insert: []bool) usize {
+    var rest = input;
+    var count: usize = 0;
+    while (rest.len >= 4 and count < out.len) {
+        const sel = rest[0];
+        const entry = static_table.table[rest[1] % static_table.table.len];
+        const name_len = @min(rest[2] % 32, rest.len - 4);
+        const value_len = @min(rest[3] % 64, rest.len - 4 - name_len);
+        const name = rest[4..][0..name_len];
+        const value = rest[4 + name_len ..][0..value_len];
+        out[count] = .{
+            .name = if (sel & 1 != 0) entry.name else name,
+            .value = if (sel & 2 != 0) entry.value else value,
+        };
+        insert[count] = sel & 4 != 0;
+        count += 1;
+        rest = rest[4 + name_len + value_len ..];
+    }
+    return count;
+}
+
+/// QPACK encode → decode returns the input fields, with and without a dynamic
+/// table.
+fn checkFieldRoundTrip(input: []const u8) !void {
+    var fields: [16]Field = undefined;
+    var insert: [16]bool = undefined;
+    const count = buildFields(input, &fields, &insert);
+
+    var data: [256]u8 = undefined;
+    var slots: [8]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 256);
+    for (fields[0..count], insert[0..count]) |f, wanted| {
+        // A full table is fine: the field is then encoded without it.
+        if (wanted) dyn.insert(f.name, f.value) catch {};
+    }
+
+    for ([_]?*const DynamicTable{ null, &dyn }) |table| {
+        var block: [4096]u8 = undefined;
+        const len = try encoder.encode(fields[0..count], &block, table);
+        var decoded: [16]Field = undefined;
+        var strings: [4096]u8 = undefined;
+        const n = try decoder.decode(block[0..len], &decoded, &strings, table);
+        try std.testing.expectEqual(count, n);
+        for (fields[0..count], decoded[0..n]) |want, got| {
+            try std.testing.expectEqualStrings(want.name, got.name);
+            try std.testing.expectEqualStrings(want.value, got.value);
+        }
+    }
+}
+
+const round_trip_seeds = [_][]const u8{
+    "www.example.com",
+    // RFC 7541 C.4.1: Huffman coding of "www.example.com".
+    &.{ 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff },
+    // Fields: indexed static, static name with literal value, literal name,
+    // and two that go into the dynamic table.
+    &([_]u8{ 3, 17, 0, 0 } ++ [_]u8{ 1, 0, 0, 15 } ++ "www.example.com".*),
+    &([_]u8{ 4, 0, 10, 12 } ++ "custom-keycustom-value".* ++ [_]u8{ 5, 1, 0, 12 } ++ "/sample/path".*),
+};
+const round_trip_corpus = smithCorpus(&round_trip_seeds);
+
+fn fuzzPrimitives(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    const len = smith.slice(&buf);
+    try checkPrimitiveRoundTrips(buf[0..len]);
+}
+
+test "fuzz: Huffman, string and integer round trips" {
+    try std.testing.fuzz({}, fuzzPrimitives, .{ .corpus = &round_trip_corpus });
+}
+
+fn fuzzFields(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    const len = smith.slice(&buf);
+    try checkFieldRoundTrip(buf[0..len]);
+}
+
+test "fuzz: QPACK field section round trip" {
+    try std.testing.fuzz({}, fuzzFields, .{ .corpus = &round_trip_corpus });
 }
 
 /// Integer values that overflow careless length and index arithmetic.

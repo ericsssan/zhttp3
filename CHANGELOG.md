@@ -19,6 +19,15 @@
     `H3Error` QPACK constants are `qpack_decompression_failed`,
     `qpack_encoder_stream_error` and `qpack_decoder_stream_error`.
 
+- Malformed request pseudo-headers and invalid fields in request headers or
+  trailers return `InvalidFrame` before dispatch, mapped to H3_MESSAGE_ERROR
+  (RFC 9114 §§4.1.2, 4.2–4.4 and RFC 9110 §5.5). Pseudo-header checks
+  cover method, scheme, path, and authority values. Field values reject
+  leading and trailing space or tab and ASCII controls other than an interior
+  tab (RFC 9114 §10.3). (#12)
+- `Request` exposes optional `scheme` and `authority`. For HTTP(S) requests
+  without `:authority`, `authority` comes from the Host field. (#12)
+
 - Control-stream parsing uses explicit error sets. (#33, #37)
   - `frame.parseGoaway`, `frame.parseCancelPush`, and
     `frame.parseMaxPushId` return `PayloadError!u64`. Each takes a complete
@@ -26,19 +35,28 @@
     `error.Malformed` if the integer is missing or truncated, or if bytes
     follow it.
   - `settings.decodePayload` returns `DecodeError!Settings`.
-    `error.Incomplete` means an identifier/value pair is truncated.
+    `error.Incomplete` means an identifier/value pair is truncated and its
+    identifier is not reserved.
     `error.DuplicateSetting` means a recognized identifier was repeated,
-    and `error.ReservedSetting` means a complete pair used an
-    HTTP/2-reserved identifier. Unknown identifiers are ignored.
+    and `error.ReservedSetting` means an HTTP/2-reserved identifier was
+    sent, with or without a value. Unknown identifiers are ignored.
   - `Connection.processControlBytes` returns `ControlError!usize`, with the
     number of bytes consumed on success. On error, the caller closes the
     connection using `controlErrorCode(err)`. Malformed single-integer
-    payloads and incomplete SETTINGS pairs map to H3_FRAME_ERROR. Duplicate
-    recognized settings and HTTP/2-reserved settings map to H3_SETTINGS_ERROR.
+    payloads and incomplete SETTINGS pairs map to H3_FRAME_ERROR, except that
+    a reserved identifier with a missing or truncated value maps to
+    H3_SETTINGS_ERROR. Duplicate recognized settings and HTTP/2-reserved
+    settings map to H3_SETTINGS_ERROR.
   - DATA, HEADERS, PUSH_PROMISE, and the HTTP/2-reserved frame types
     `0x02`, `0x06`, `0x08`, and `0x09` are fatal on the control stream.
     After the initial SETTINGS frame they map to H3_FRAME_UNEXPECTED.
     If any appears as the first frame, it maps to H3_MISSING_SETTINGS.
+  - After an error, later `processControlBytes` calls return the same error
+    and apply no more frames. (#37)
+  - `processRequest` no longer uses up a push ID on a PUSH_PROMISE it cannot
+    build: the next push gets the ID. If it returns an error, it also restores
+    the next push ID. CANCEL_PUSH is checked against that counter as before,
+    so IDs taken with `allocatePushId` directly are still accepted. (#37)
 
 - GOAWAY follows RFC 9114 §5.2. (#8)
   - `Connection.requestStarted` and `Shutdown.requestStarted` now take the
@@ -54,6 +72,17 @@
     then with the real ID, then call `finishShutdown()`; the connection
     closes once nothing is in flight. Without it the connection never
     closes.
+
+- Responses and push promises are validated before encoding. Fields are
+  rejected, not rewritten. (#13)
+  - `processRequest` returns `InvalidResponse` for a status outside 200–599,
+    an uppercase or otherwise invalid field name, a value with a control
+    character or leading or trailing space or tab, or a connection-specific
+    field. Such responses were sent before (statuses above 999 failed with
+    `BufferTooSmall`).
+  - `buildPushPromise` returns `InvalidPushPromise` for a malformed method,
+    path or field, and `processRequest` leaves that push out.
+  - `Error` gains both members, so exhaustive switches on it need new arms.
 
 ### Security
 
@@ -71,3 +100,8 @@
   QPACK_ENCODER_STREAM_ERROR (0x0201), instead of waiting for the bytes to be buffered. (#5)
 - Control-stream and request-stream frame length limits were added in #33
   and #35; README now documents every limit. (#5)
+
+### Added
+
+- Fuzz targets for the QPACK, Huffman, HTTP/3 frame, SETTINGS, control-stream
+  and request-stream parsers, run by `zig build fuzz` and in CI. (#9)
