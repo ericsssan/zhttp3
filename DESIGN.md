@@ -165,6 +165,8 @@ For the QPACK encoder stream, `Incomplete` means the instruction has not
 fully arrived, and `encoderStreamAction` returns null. `Overflow`,
 `InvalidCode`, `EosInValue`, `BufferTooSmall`, `InvalidIndex`, `TableError`
 and `StringTooLarge` close the connection with QPACK_ENCODER_STREAM_ERROR.
+The Duplicate instruction (RFC 9204 §4.3.4) is not decoded yet:
+`processInstruction` returns `Incomplete` for it.
 
 ### Server Layer
 

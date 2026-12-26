@@ -255,6 +255,9 @@ pub fn requestAction(err: Error, in_buf: []const u8) Action {
 /// `err` (RFC 9204 §6), or null for `error.Incomplete`: keep the bytes and
 /// call again when more arrive. `scratch` must be at least the table capacity,
 /// as `processInstruction` requires.
+///
+/// `processInstruction` does not decode the Duplicate instruction (RFC 9204
+/// §4.3.4) yet and returns `error.Incomplete` for it, so this returns null.
 pub fn encoderStreamAction(err: qpack.encoder_stream.Error) ?Action {
     return switch (err) {
         error.Incomplete => null,
