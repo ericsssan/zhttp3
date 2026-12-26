@@ -103,10 +103,11 @@ and can then contain letters, digits, `+`, `-`, or `.`. For every scheme,
 contain space, tab, or `#`.
 
 For `http`, `https`, and ordinary CONNECT, the authority must contain a
-host and no userinfo. Across schemes, spaces, tabs, `/`, `?`, `#`, and
-backslashes are disallowed in the authority. For `http` and `https`,
-`:authority` and Host must match byte for byte when both are present
-(RFC 9114 §§4.2–4.4 and RFC 9110 §§4.2.1–4.2.2, 9.1).
+host and no userinfo. For every scheme, `:authority` cannot contain spaces,
+tabs, `/`, `?`, `#`, or backslashes. Other schemes allow userinfo in
+`:authority`. For `http` and `https`, `:authority` and Host must match byte
+for byte when both are present (RFC 9114 §§4.2–4.4 and RFC 9110
+§§4.2.1–4.2.2, 9.1).
 
 In headers and trailers, field names must be lowercase tokens. Field values
 cannot contain leading or trailing space or tab, or ASCII controls other
@@ -126,7 +127,9 @@ Use `connection.requestErrorCode(err)` for request errors. `InvalidFrame`
 is a stream error (H3_MESSAGE_ERROR) for a malformed request field section
 or invalid, repeated or mismatched Content-Length (RFC 9114 §4.1.2).
 `InvalidHeaders` (QPACK_DECOMPRESSION_FAILED) and `UnexpectedFrame`
-(H3_FRAME_UNEXPECTED) close the connection. The helper maps `Incomplete`
+(H3_FRAME_UNEXPECTED) close the connection. `InvalidResponse`,
+`PeerFieldSectionTooLarge` and `BufferTooSmall` come from the response, after
+the handler has run, and map to H3_INTERNAL_ERROR. The helper maps `Incomplete`
 to H3_REQUEST_INCOMPLETE. The same error covers missing HEADERS and a frame
 cut off at FIN. If a frame was cut off at FIN, the caller must close the
 connection with H3_FRAME_ERROR.
@@ -137,9 +140,6 @@ To tell the two apart after `Incomplete`, walk the buffer from offset 0. While
 a frame was cut off at FIN. Otherwise add `hdr.header_len + hdr.payload_len`
 to `offset`. If the walk reaches the end of the buffer, no HEADERS frame
 arrived.
-
-Further request validation is tracked in
-[#12](https://github.com/ericsssan/zhttp3/issues/12).
 
 ### Limits
 
@@ -188,13 +188,32 @@ status must be 200–599. Field names must be lowercase tokens, values cannot
 have leading or trailing space or tab or ASCII controls other than an interior
 tab, and connection-specific fields (`connection`, `keep-alive`,
 `proxy-connection`, `te`, `transfer-encoding`, `upgrade`) are not allowed.
-Otherwise it returns `InvalidResponse`; reset the stream with
-H3_INTERNAL_ERROR. Content-Length is not checked against the body.
 
-A push promise follows the same field rules, except that `te: trailers` is
-allowed. An invalid one is left out. Add `:scheme` and `:authority` to
-`PushPromise.headers` before any other field: RFC 9114 requires both, and the
-library does not add or require them.
+`content-length` must be a single decimal value equal to the body length. A
+reply to HEAD and a 204, 205 or 304 response must have an empty body, so a
+handler that serves HEAD has to leave `body` empty. A reply to HEAD and a 304
+may give the length a GET would have had. A 204 cannot have `content-length`,
+and a 205 can only give 0. A 2xx reply to CONNECT cannot have
+`content-length`; its body is sent as tunnel data (RFC 9110 §§8.6, 9.3, 15).
+
+A response that breaks these rules returns `InvalidResponse` before anything
+is written; reset the stream with H3_INTERNAL_ERROR. A `headers.len` or
+`push_count` over its maximum returns `BufferTooSmall`.
+
+A push promise must be a GET or HEAD with a path that starts with `/`. Add
+`:scheme` and `:authority` to `PushPromise.headers` before any other field:
+
+```zig
+const push = try res.addPush("GET", "/style.css");
+try push.headers.add(":scheme", "https");
+try push.headers.add(":authority", "example.com");
+```
+
+`:authority` cannot be empty and follows the request rules above: `http` and
+`https` need a host and no userinfo. A Host field must equal it.
+`content-length`, if present, must be a single 0. Other fields follow the
+request rules. An invalid promise is left out and the response is still sent
+(RFC 9114 §§4.3.1, 4.6).
 
 ---
 

@@ -144,6 +144,7 @@ authority. See RFC 9114 §§4.2–4.4 and RFC 9110 §§5.1, 5.5.
 | Total DATA exceeds the body limit | `BodyTooLarge` | H3_EXCESSIVE_LOAD, stream. The caller can send 413. |
 | Trailers, unknown frame payloads and frame headers exceed the skip budget | `SkippedFramesTooLarge` | H3_EXCESSIVE_LOAD, connection |
 | Local response exceeds output capacity or peer field section limit | `BufferTooSmall`, `PeerFieldSectionTooLarge` | H3_INTERNAL_ERROR, stream |
+| Handler's status, fields or body would make the response malformed (RFC 9114 §4.1.2) | `InvalidResponse` | H3_INTERNAL_ERROR, stream |
 
 ### Server Layer
 

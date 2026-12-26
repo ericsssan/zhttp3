@@ -72,6 +72,8 @@ pub const Request = struct {
 /// Handlers add push promises to Response before (or alongside) the response.
 /// The HTTP/3 adapter layer translates these into PUSH_PROMISE frames and
 /// push streams on the wire.
+/// `method` is GET or HEAD, and `headers` starts with `:scheme` and
+/// `:authority`; otherwise the HTTP/3 layer does not send the promise.
 pub const PushPromise = struct {
     method: []const u8,
     path: []const u8,
@@ -98,8 +100,10 @@ pub const Response = struct {
         return p;
     }
 
-    /// Return a slice over the enqueued push promises.
+    /// Return a slice over the enqueued push promises. `push_count` must not
+    /// exceed MAX_PUSH_PROMISES.
     pub fn pushes(self: *const Response) []const PushPromise {
+        std.debug.assert(self.push_count <= MAX_PUSH_PROMISES);
         return self.push_promises[0..self.push_count];
     }
 };
