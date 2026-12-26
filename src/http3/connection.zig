@@ -168,7 +168,7 @@ pub fn fieldSectionSize(fields: []const QpackField) u64 {
 }
 
 /// Errors `processControlBytes` can return. Every one is a connection error:
-/// the transport closes the connection with `controlErrorCode(err)`.
+/// see `controlAction`.
 pub const ControlError = error{
     MissingSettings,
     DuplicateSettings,
@@ -214,14 +214,83 @@ pub fn controlErrorCode(err: ControlError) H3Error {
     };
 }
 
-/// Maps an error from `processRequest` after FIN. InvalidFrame is a stream
+/// What the transport does about a failure — RFC 9114 §8.
+pub const Action = union(enum) {
+    /// Connection error: send CONNECTION_CLOSE with this code.
+    close_connection: H3Error,
+    /// Stream error: abort the request stream with this code (RESET_STREAM
+    /// and STOP_SENDING).
+    reset_stream: H3Error,
+};
+
+/// The action to take after `processControlBytes` returns `err`.
+pub fn controlAction(err: ControlError) Action {
+    return .{ .close_connection = controlErrorCode(err) };
+}
+
+/// The action to take after `processRequest` or `requestStarted` returns
+/// `err`. `in_buf` is the request stream passed to `processRequest`. It is
+/// read only for `error.Incomplete`: a frame cut off at FIN closes the
+/// connection with H3_FRAME_ERROR (RFC 9114 §7.1), and a stream that ends
+/// without HEADERS is reset with H3_REQUEST_INCOMPLETE (§4.1). For the other
+/// errors it may be empty.
+///
+/// Where an HTTP 431 or 413 response fits (header and body limits), the
+/// caller can send one in place of the reset.
+pub fn requestAction(err: Error, in_buf: []const u8) Action {
+    return switch (err) {
+        error.InvalidHeaders,
+        error.UnexpectedFrame,
+        error.SkippedFramesTooLarge,
+        => .{ .close_connection = requestErrorCode(err) },
+        error.Incomplete => if (endsInsideFrame(in_buf))
+            .{ .close_connection = .frame_error }
+        else
+            .{ .reset_stream = requestErrorCode(err) },
+        else => .{ .reset_stream = requestErrorCode(err) },
+    };
+}
+
+/// The action to take after `qpack.encoder_stream.processInstruction` returns
+/// `err` (RFC 9204 §6), or null for `error.Incomplete`: keep the bytes and
+/// call again when more arrive. `scratch` must be at least the table capacity,
+/// as `processInstruction` requires.
+///
+/// `processInstruction` does not decode the Duplicate instruction (RFC 9204
+/// §4.3.4) yet and returns `error.Incomplete` for it, so this returns null.
+pub fn encoderStreamAction(err: qpack.encoder_stream.Error) ?Action {
+    return switch (err) {
+        error.Incomplete => null,
+        error.Overflow,
+        error.InvalidCode,
+        error.EosInValue,
+        error.BufferTooSmall,
+        error.InvalidIndex,
+        error.TableError,
+        error.StringTooLarge,
+        => .{ .close_connection = H3Error.qpack_encoder_stream_error },
+    };
+}
+
+/// True if `buf` ends partway through a frame header or payload.
+fn endsInsideFrame(buf: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < buf.len) {
+        const hdr = frame.parseHeader(buf[pos..]) catch return true;
+        pos = payloadEnd(buf.len, pos + hdr.header_len, hdr.payload_len) orelse return true;
+    }
+    return false;
+}
+
+/// Maps an error from `processRequest` after FIN. `requestAction` also says
+/// whether it is a stream or a connection error. InvalidFrame is a stream
 /// error (H3_MESSAGE_ERROR). InvalidHeaders (QPACK_DECOMPRESSION_FAILED) and
 /// UnexpectedFrame (H3_FRAME_UNEXPECTED) are connection errors. For header
 /// and body limits, use an HTTP 431 or 413 response or a stream reset with
 /// H3_EXCESSIVE_LOAD. For SkippedFramesTooLarge, close the connection with
 /// H3_EXCESSIVE_LOAD. Incomplete maps to H3_REQUEST_INCOMPLETE and also
-/// covers a frame cut off at FIN. For a cut-off frame use H3_FRAME_ERROR
-/// and close the connection (RFC 9114 §7.1).
+/// covers a frame cut off at FIN, which is a connection error of type
+/// H3_FRAME_ERROR (RFC 9114 §7.1); `requestAction` tells the two apart.
 /// QPACK codes have no tag name. Log the integer value or use
 /// `std.enums.tagName`, which returns null for these codes.
 pub fn requestErrorCode(err: Error) H3Error {
@@ -827,7 +896,7 @@ pub fn Connection(comptime cfg: Config) type {
         /// Errors, all returned before the handler runs:
         ///   Incomplete     missing HEADERS (stream error H3_REQUEST_INCOMPLETE)
         ///                  or a frame cut off at FIN (connection error
-        ///                  H3_FRAME_ERROR).
+        ///                  H3_FRAME_ERROR). `requestAction` tells them apart.
         ///   UnexpectedFrame  a frame not allowed on a request stream
         ///                  (CANCEL_PUSH, SETTINGS, PUSH_PROMISE, GOAWAY,
         ///                  MAX_PUSH_ID, or an HTTP/2 type 0x02/0x06/0x08/0x09),
@@ -3753,4 +3822,80 @@ test "Connection.processRequest: push_count past MAX_PUSH_PROMISES returns Buffe
     var out_buf: [2048]u8 = undefined;
     try std.testing.expectError(error.BufferTooSmall, conn.processRequest(in_buf[0..in_len], &out_buf, S.h));
     try std.testing.expectEqual(@as(u64, 0), conn.next_push_id);
+}
+
+test "controlAction: every control error closes the connection" {
+    const cases = [_]struct { err: ControlError, code: H3Error }{
+        .{ .err = error.MissingSettings, .code = .missing_settings },
+        .{ .err = error.DuplicateSettings, .code = .frame_unexpected },
+        .{ .err = error.UnexpectedFrame, .code = .frame_unexpected },
+        .{ .err = error.InvalidFrame, .code = .frame_error },
+        .{ .err = error.InvalidSettings, .code = .settings_error },
+        .{ .err = error.InvalidId, .code = .id_error },
+        .{ .err = error.SettingsTooLarge, .code = .excessive_load },
+        .{ .err = error.PriorityUpdateTooLarge, .code = .excessive_load },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(Action{ .close_connection = c.code }, controlAction(c.err));
+    }
+}
+
+test "requestAction: scope and code of each request error" {
+    const close = [_]struct { err: Error, code: H3Error }{
+        .{ .err = error.InvalidHeaders, .code = H3Error.qpack_decompression_failed },
+        .{ .err = error.UnexpectedFrame, .code = .frame_unexpected },
+        .{ .err = error.SkippedFramesTooLarge, .code = .excessive_load },
+    };
+    for (close) |c| {
+        try std.testing.expectEqual(Action{ .close_connection = c.code }, requestAction(c.err, ""));
+    }
+    const reset = [_]struct { err: Error, code: H3Error }{
+        .{ .err = error.InvalidFrame, .code = .message_error },
+        .{ .err = error.HeaderBlockTooLarge, .code = .excessive_load },
+        .{ .err = error.HeaderSectionTooLarge, .code = .excessive_load },
+        .{ .err = error.TooManyHeaders, .code = .excessive_load },
+        .{ .err = error.BodyTooLarge, .code = .excessive_load },
+        .{ .err = error.PeerFieldSectionTooLarge, .code = .internal_error },
+        .{ .err = error.InvalidResponse, .code = .internal_error },
+        .{ .err = error.BufferTooSmall, .code = .internal_error },
+        .{ .err = error.ShutdownError, .code = .internal_error },
+        .{ .err = error.RequestRejected, .code = .request_rejected },
+    };
+    for (reset) |c| {
+        try std.testing.expectEqual(Action{ .reset_stream = c.code }, requestAction(c.err, ""));
+    }
+}
+
+test "requestAction: Incomplete depends on how the stream ends" {
+    const missing_headers = Action{ .reset_stream = .request_incomplete };
+    const cut_off = Action{ .close_connection = .frame_error };
+    const cases = [_]struct { bytes: []const u8, action: Action }{
+        // No frames, and one whole unknown frame with no HEADERS.
+        .{ .bytes = "", .action = missing_headers },
+        .{ .bytes = &.{ 0x21, 0x01, 0xaa }, .action = missing_headers },
+        // A type with no length.
+        .{ .bytes = &.{0x01}, .action = cut_off },
+        // HEADERS declaring 4 bytes and carrying 1.
+        .{ .bytes = &.{ 0x01, 0x04, 0x00 }, .action = cut_off },
+        // A whole unknown frame, then a cut-off one.
+        .{ .bytes = &.{ 0x21, 0x00, 0x21, 0x02, 0xaa }, .action = cut_off },
+        // HEADERS, then DATA declaring 100 bytes and carrying none.
+        .{ .bytes = &.{ 0x01, 0x00, 0x00, 0x40, 0x64 }, .action = cut_off },
+    };
+    var conn: Connection(.{}) = .{};
+    var out: [64]u8 = undefined;
+    for (cases) |c| {
+        try std.testing.expectError(error.Incomplete, conn.processRequest(c.bytes, &out, countingOkHandler));
+        try std.testing.expectEqual(c.action, requestAction(error.Incomplete, c.bytes));
+    }
+}
+
+test "encoderStreamAction: errors close the connection, Incomplete waits" {
+    const close = Action{ .close_connection = H3Error.qpack_encoder_stream_error };
+    const errors = [_]qpack.encoder_stream.Error{
+        error.Overflow,     error.InvalidCode, error.EosInValue,     error.BufferTooSmall,
+        error.InvalidIndex, error.TableError,  error.StringTooLarge,
+    };
+    for (errors) |err| try std.testing.expectEqual(close, encoderStreamAction(err).?);
+    try std.testing.expectEqual(@as(?Action, null), encoderStreamAction(error.Incomplete));
 }
