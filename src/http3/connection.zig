@@ -419,7 +419,10 @@ fn validateResponse(res: *const Response, method: []const u8) Error!void {
     if (res.status == 204 and content_length != null) return error.InvalidResponse;
     // Replies to HEAD and 304 responses have no content, but their
     // Content-Length describes the content a GET would get.
-    const describes_get = std.mem.eql(u8, method, "HEAD") or res.status == 304;
+    // A GET answered with 205 has no content either, so that length is 0
+    // even for HEAD (RFC 9110 §§8.6, 15.3.6).
+    const describes_get = res.status == 304 or
+        (std.mem.eql(u8, method, "HEAD") and res.status != 205);
     if ((describes_get or res.status == 204 or res.status == 205) and res.body.len != 0)
         return error.InvalidResponse;
     if (content_length) |length| {
@@ -856,8 +859,8 @@ pub fn Connection(comptime cfg: Config) type {
         /// field (including `te`) is present. Also: content-length is repeated,
         /// is not a decimal number or differs from the body length; a reply to
         /// HEAD or a 204, 205 or 304 response has a body; a 204 or a 2xx reply
-        /// to CONNECT has content-length. A reply to HEAD and a 304 may give
-        /// any content-length. Nothing is rewritten or dropped.
+        /// to CONNECT has content-length. A 304, and a reply to HEAD other than
+        /// 205, may give any content-length. Nothing is rewritten or dropped.
         /// BufferTooSmall: `headers.len` or `push_count` is over its maximum.
         /// A push that buildPushPromise rejects is left out, and the response
         /// is still written.
@@ -1161,7 +1164,8 @@ pub fn Connection(comptime cfg: Config) type {
         /// Write a push stream opening (stream_type=0x01 + push_id) into buf.
         ///
         /// The caller opens a new unidirectional QUIC stream, sends these bytes
-        /// first, then sends HEADERS + DATA frames for the pushed response.
+        /// first, then sends HEADERS + DATA frames for the pushed response. For
+        /// a HEAD promise, send no DATA (RFC 9110 §9.3.2).
         pub fn buildPushStreamOpening(_: *const Self, push_id: u64, buf: []u8) Error!usize {
             return push_mod.writePushStreamOpening(buf, push_id) catch return error.BufferTooSmall;
         }
@@ -3697,6 +3701,11 @@ test "response validation #54: HEAD, 204, 205 and 304 have no body" {
     try expectContent("HEAD", 200, &.{"10"}, "", true);
     try expectContent("HEAD", 200, &.{}, "abc", false);
     try expectContent("HEAD", 404, &.{"3"}, "abc", false);
+    // A GET would get no content with a 205.
+    try expectContent("HEAD", 205, &.{}, "", true);
+    try expectContent("HEAD", 205, &.{"0"}, "", true);
+    try expectContent("HEAD", 205, &.{"5"}, "", false);
+    try expectContent("HEAD", 205, &.{}, "abc", false);
 
     try expectContent("GET", 204, &.{}, "", true);
     try expectContent("GET", 204, &.{}, "abc", false);

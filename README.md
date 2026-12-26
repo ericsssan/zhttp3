@@ -193,7 +193,7 @@ tab, and connection-specific fields (`connection`, `keep-alive`,
 reply to HEAD and a 204, 205 or 304 response must have an empty body, so a
 handler that serves HEAD has to leave `body` empty. A reply to HEAD and a 304
 may give the length a GET would have had. A 204 cannot have `content-length`,
-and a 205 can only give 0. A 2xx reply to CONNECT cannot have
+and a 205, including in reply to HEAD, can only give 0. A 2xx reply to CONNECT cannot have
 `content-length`; its body is sent as tunnel data (RFC 9110 §§8.6, 9.3, 15).
 
 A response that breaks these rules returns `InvalidResponse` before anything
@@ -204,10 +204,15 @@ A push promise must be a GET or HEAD with a path that starts with `/`. Add
 `:scheme` and `:authority` to `PushPromise.headers` before any other field:
 
 ```zig
-const push = try res.addPush("GET", "/style.css");
-try push.headers.add(":scheme", "https");
-try push.headers.add(":authority", "example.com");
+const push = res.addPush("GET", "/style.css") catch return;
+push.headers.add(":scheme", "https") catch unreachable;
+push.headers.add(":authority", "example.com") catch unreachable;
 ```
+
+A promise without both is dropped, and the response is still sent. The two
+fields count toward the 64 in `PushPromise.headers`, which leaves 62 for
+others. The caller writes the pushed response; for a HEAD promise, send no
+DATA.
 
 `:authority` cannot be empty and follows the request rules above: `http` and
 `https` need a host and no userinfo. A Host field must equal it.
