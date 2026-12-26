@@ -6,7 +6,8 @@
 // (including GREASE values, 0x1f * N + 0x21), and unknown codes must not be
 // treated as errors in themselves — RFC 9114 §8.1, §9.
 //
-// See `connection.controlErrorCode` and `connection.requestErrorCode`.
+// See `connection.controlAction`, `connection.requestAction` and
+// `connection.encoderStreamAction`.
 
 pub const H3Error = enum(u64) {
     no_error = 0x0100,

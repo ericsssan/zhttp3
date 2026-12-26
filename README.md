@@ -123,23 +123,22 @@ If trailer validation fails, an error decoding the initial headers or
 checking their field limits takes precedence. This includes `TooManyHeaders`
 and `HeaderSectionTooLarge`.
 
-Use `connection.requestErrorCode(err)` for request errors. `InvalidFrame`
-is a stream error (H3_MESSAGE_ERROR) for a malformed request field section
-or invalid, repeated or mismatched Content-Length (RFC 9114 §4.1.2).
-`InvalidHeaders` (QPACK_DECOMPRESSION_FAILED) and `UnexpectedFrame`
+Use `connection.requestAction(err, in_buf)` for request errors. It returns a
+`connection.Action`, either `reset_stream` or `close_connection`, with the
+HTTP/3 error code; `in_buf` is the buffer passed to `processRequest`.
+`InvalidFrame` resets the stream (H3_MESSAGE_ERROR) for a malformed request
+field section or invalid, repeated or mismatched Content-Length (RFC 9114
+§4.1.2). `InvalidHeaders` (QPACK_DECOMPRESSION_FAILED) and `UnexpectedFrame`
 (H3_FRAME_UNEXPECTED) close the connection. `InvalidResponse`,
 `PeerFieldSectionTooLarge` and `BufferTooSmall` come from the response, after
-the handler has run, and map to H3_INTERNAL_ERROR. The helper maps `Incomplete`
-to H3_REQUEST_INCOMPLETE. The same error covers missing HEADERS and a frame
-cut off at FIN. If a frame was cut off at FIN, the caller must close the
-connection with H3_FRAME_ERROR.
+the handler has run, and reset the stream with H3_INTERNAL_ERROR.
+`Incomplete` closes the connection with H3_FRAME_ERROR when a frame was cut
+off at FIN, and otherwise, with HEADERS missing, resets the stream with
+H3_REQUEST_INCOMPLETE.
 
-To tell the two apart after `Incomplete`, walk the buffer from offset 0. While
-`offset < buf.len`, call `frame.parseHeader(buf[offset..])`. If it returns
-`error.Incomplete`, or `hdr.payload_len > buf.len - offset - hdr.header_len`,
-a frame was cut off at FIN. Otherwise add `hdr.header_len + hdr.payload_len`
-to `offset`. If the walk reaches the end of the buffer, no HEADERS frame
-arrived.
+For the control stream use `connection.controlAction(err)`, and for QPACK
+encoder stream errors `connection.encoderStreamAction(err)`. DESIGN.md lists
+every mapping.
 
 ### Limits
 

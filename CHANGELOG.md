@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- `connection.Action` (also `http3.Action`) says whether a failure closes the
+  connection or resets the request stream, and with which code. (#10)
+  - `controlAction` covers `processControlBytes`, and `requestAction` covers
+    `processRequest` and `requestStarted`. `requestAction` also separates the
+    two meanings of `Incomplete`.
+  - `encoderStreamAction` maps QPACK encoder stream errors to
+    QPACK_ENCODER_STREAM_ERROR.
+
 ### Changed (breaking)
 
 - Push promises and response content follow RFC 9114 §§4.1.2 and 4.6 and

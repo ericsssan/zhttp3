@@ -87,9 +87,9 @@ MAX_PUSH_ID (0xD)  — flow control for server push
 ```
 
 Control-stream validation (`Connection.processControlBytes`). Every failure
-is a connection error; `connection.controlErrorCode(err)` gives the code to
-close with. The error is sticky: later calls return it and apply no more
-frames.
+is a connection error; `connection.controlAction(err)` returns
+`close_connection` with the code. The error is sticky: later calls return it
+and apply no more frames.
 
 | Peer sends | Zig error | H3 error code |
 |---|---|---|
@@ -115,10 +115,20 @@ setting identifiers are ignored. The checks assume the peer is a
 client; direction checks for a client-side connection (for example, rejecting
 MAX_PUSH_ID from a server) come with client mode.
 
-Call `Connection.processRequest` after FIN. Use
-`connection.requestErrorCode(err)` for its errors and
-`connection.controlErrorCode(err)` for errors from
-`Connection.processControlBytes`. On the control stream `InvalidFrame`
+Errors map to a `connection.Action`: `close_connection` (send
+CONNECTION_CLOSE) or `reset_stream` (abort the request stream with
+RESET_STREAM and STOP_SENDING), each carrying an `H3Error` — RFC 9114 §8,
+RFC 9204 §6.
+
+| Errors from | Action |
+|---|---|
+| `Connection.processControlBytes` | `connection.controlAction(err)` |
+| `Connection.processRequest`, `Connection.requestStarted` | `connection.requestAction(err, in_buf)` |
+| `qpack.encoder_stream.processInstruction` | `connection.encoderStreamAction(err)` |
+
+`controlErrorCode` and `requestErrorCode` return the code alone.
+
+Call `Connection.processRequest` after FIN. On the control stream `InvalidFrame`
 identifies a malformed frame payload and maps to H3_FRAME_ERROR. On a
 request stream it identifies malformed message semantics and maps to
 H3_MESSAGE_ERROR.
@@ -133,18 +143,28 @@ field values, and connection-specific field restrictions to headers and
 trailers. Then it dispatches a `Request` with the optional scheme and
 authority. See RFC 9114 §§4.2–4.4 and RFC 9110 §§5.1, 5.5.
 
+`Incomplete` covers two conditions with different scope, so `requestAction`
+takes the request bytes and checks whether they end inside a frame.
+
 | Request-stream condition | Zig error | Wire code and scope |
 |---|---|---|
 | Malformed request pseudo-headers or fields, including invalid trailers or invalid, repeated or mismatched Content-Length (RFC 9114 §4.1.2) | `InvalidFrame` | H3_MESSAGE_ERROR, stream |
 | QPACK decoding failure in either field section | `InvalidHeaders` | QPACK_DECOMPRESSION_FAILED, connection |
 | Disallowed frame type or frame order | `UnexpectedFrame` | H3_FRAME_UNEXPECTED, connection |
-| A frame cut off at FIN | `Incomplete` | H3_FRAME_ERROR, connection. The transport distinguishes a cut-off frame from missing HEADERS. |
+| A frame cut off at FIN | `Incomplete` | H3_FRAME_ERROR, connection |
 | Stream ends without HEADERS | `Incomplete` | H3_REQUEST_INCOMPLETE, stream |
 | Encoded initial HEADERS, decoded field count or size, or Huffman scratch exceeds a limit | `HeaderBlockTooLarge`, `TooManyHeaders`, `HeaderSectionTooLarge` | H3_EXCESSIVE_LOAD, stream. The caller can send 431. |
 | Total DATA exceeds the body limit | `BodyTooLarge` | H3_EXCESSIVE_LOAD, stream. The caller can send 413. |
 | Trailers, unknown frame payloads and frame headers exceed the skip budget | `SkippedFramesTooLarge` | H3_EXCESSIVE_LOAD, connection |
 | Local response exceeds output capacity or peer field section limit | `BufferTooSmall`, `PeerFieldSectionTooLarge` | H3_INTERNAL_ERROR, stream |
 | Handler's status, fields or body would make the response malformed (RFC 9114 §4.1.2) | `InvalidResponse` | H3_INTERNAL_ERROR, stream |
+| Request stream at or above the GOAWAY ID (§5.2), from `requestStarted` | `RequestRejected` | H3_REQUEST_REJECTED, stream |
+| `requestStarted` called with a stream ID or in a state it does not accept | `ShutdownError` | H3_INTERNAL_ERROR, stream |
+
+For the QPACK encoder stream, `Incomplete` means the instruction has not
+fully arrived, and `encoderStreamAction` returns null. `Overflow`,
+`InvalidCode`, `EosInValue`, `BufferTooSmall`, `InvalidIndex`, `TableError`
+and `StringTooLarge` close the connection with QPACK_ENCODER_STREAM_ERROR.
 
 ### Server Layer
 

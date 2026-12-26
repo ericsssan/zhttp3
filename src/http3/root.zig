@@ -19,6 +19,7 @@ pub const Shutdown = shutdown.Shutdown;
 pub const ShutdownState = shutdown.ShutdownState;
 pub const Connection = connection.Connection;
 pub const H3Error = error_code.H3Error;
+pub const Action = connection.Action;
 
 test {
     @import("std").testing.refAllDecls(@This());

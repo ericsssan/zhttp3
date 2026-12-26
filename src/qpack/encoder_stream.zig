@@ -33,8 +33,7 @@ pub const Error = error{
     /// A name or value string declares a length larger than the dynamic
     /// table capacity, so the entry could never fit. Rejected from the length
     /// prefix, before the string is buffered (RFC 9204 §4.3.1, §4.3.2;
-    /// QPACK_ENCODER_STREAM_ERROR, 0x0201: not mapped here; the caller closes
-    /// the connection with it).
+    /// QPACK_ENCODER_STREAM_ERROR; see `connection.encoderStreamAction`).
     StringTooLarge,
 };
 
