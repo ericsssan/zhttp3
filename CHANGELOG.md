@@ -4,6 +4,21 @@
 
 ### Changed (breaking)
 
+- Push promises and response content follow RFC 9114 §§4.1.2 and 4.6 and
+  RFC 9110. (#54)
+  - A push promise must be GET or HEAD, carry `:scheme` and `:authority` in
+    `PushPromise.headers`, and have no `content-length` other than 0.
+    Promises without them are no longer sent. For schemes other than http and
+    https, userinfo in `:authority` is now accepted.
+  - `processRequest` returns `InvalidResponse` for a `content-length` that is
+    repeated, not a decimal number or different from the body length (except
+    in replies to HEAD and 304 responses, which give the length a GET would
+    have had); for a body in reply to HEAD or with status 204, 205 or 304; for
+    a nonzero `content-length` with status 205; and for `content-length` with
+    status 204 or in a 2xx reply to CONNECT.
+  - `processRequest` returns `BufferTooSmall` for a `push_count` above
+    `MAX_PUSH_PROMISES`.
+
 - Request validation runs before dispatch after FIN. (#38)
   - The caller must cap its request buffer until FIN; see README Limits.
   - Huffman-decoded strings exceeding `Config.max_header_string_buf` now

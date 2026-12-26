@@ -80,6 +80,10 @@ fn queryParam(query: []const u8, param: []const u8) ?[]const u8 {
 
 /// GET /v1/get?key=<key>
 pub fn kvGet(req: *const Request, res: *Response) void {
+    // A reply to HEAD has no body.
+    defer if (std.mem.eql(u8, req.method, "HEAD")) {
+        res.body = "";
+    };
     const key = queryParam(req.query, "key") orelse {
         res.status = 400;
         res.body = "missing key";
@@ -217,6 +221,24 @@ test "kvSet then kvGet round-trip" {
     kvGet(&get_req, &get_res);
     try std_.testing.expectEqual(@as(u16, 200), get_res.status);
     try std_.testing.expectEqualStrings("hello", get_res.body);
+}
+
+test "kvGet: a reply to HEAD has no body" {
+    const std_ = @import("std");
+    resetStore();
+    _ = _store.set("greeting", "hello");
+    for ([_][]const u8{ "key=greeting", "key=missing", "" }) |query| {
+        var req: Request = .{
+            .method = "HEAD",
+            .path = "/v1/get",
+            .query = query,
+            .headers = .{},
+            .body = "",
+        };
+        var res: Response = .{};
+        kvGet(&req, &res);
+        try std_.testing.expectEqualStrings("", res.body);
+    }
 }
 
 test "kvSet: invalid body returns 400" {

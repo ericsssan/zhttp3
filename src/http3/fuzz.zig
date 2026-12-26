@@ -269,6 +269,8 @@ var seen: struct {
     /// The regular fields the response should carry, copied from the request.
     fields: [server_types.MAX_HEADERS]qpack.Field,
     field_count: usize,
+    /// Whether the request was HEAD, so its response has no body.
+    head: bool,
     /// The path of the request, which the handler also promises.
     path: []const u8,
     strings: [4096]u8,
@@ -295,7 +297,9 @@ fn echoHandler(req: *const Request, res: *Response) void {
     seen.body_len = req.body.len;
     @memcpy(seen.body[0..req.body.len], req.body);
 
-    res.body = req.body;
+    seen.head = std.mem.eql(u8, req.method, "HEAD");
+    if (!seen.head) res.body = req.body;
+    const tunnel = std.mem.eql(u8, req.method, "CONNECT");
     seen.field_count = 0;
     seen.strings_len = 0;
     seen.path = seen.copy(req.path);
@@ -305,9 +309,13 @@ fn echoHandler(req: *const Request, res: *Response) void {
     for (req.headers.items()) |h| {
         // `te: trailers` is valid in a request but not in a response.
         if (std.mem.eql(u8, h.name, "te")) continue;
+        // Nor is content-length in a 2xx reply to CONNECT.
+        if (tunnel and std.mem.eql(u8, h.name, "content-length")) continue;
         echoField(res, h.name, h.value);
     }
-    _ = res.addPush("GET", req.path) catch unreachable;
+    const p = res.addPush("GET", req.path) catch unreachable;
+    p.headers.add(":scheme", "https") catch unreachable;
+    p.headers.add(":authority", "host") catch unreachable;
 }
 
 /// Join the DATA payloads of a stream of complete frames.
@@ -360,7 +368,7 @@ fn checkResponse(out: []const u8, body: []const u8) !void {
                 const p = try push.parsePushPromise(payload);
                 try testing.expectEqual(0, p.push_id);
                 const count = try qpack.decoder.decode(p.header_block, &fields, &strings, null);
-                try testing.expectEqual(2, count);
+                try testing.expectEqual(4, count);
                 try expectField(":method", "GET", fields[0]);
                 try expectField(":path", seen.path, fields[1]);
             },
@@ -396,7 +404,7 @@ fn checkRequest(input: []const u8) !void {
         var joined: [64]u8 = undefined;
         const body = try joinData(input, &joined);
         try testing.expectEqualSlices(u8, body, seen.body[0..seen.body_len]);
-        try checkResponse(out[0..n], body);
+        try checkResponse(out[0..n], if (seen.head) "" else body);
     } else |err| {
         _ = connection.requestErrorCode(err);
         // A request the handler accepted can always be echoed.
