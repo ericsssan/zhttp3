@@ -39,6 +39,11 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
+    // The example server needs zquic. The dependency is lazy and asked for
+    // only when zhttp3 itself is being built, so packages that depend on
+    // zhttp3 never fetch it.
+    if (b.isRoot()) addExampleServer(b, target, optimize, http3_mod, server_mod);
+
     // Individual test modules — each pulls in its transitive imports.
     const varint_mod = b.createModule(.{
         .root_source_file = b.path("src/http3/varint.zig"),
@@ -160,4 +165,34 @@ pub fn build(b: *std.Build) void {
 
     const qpack_fuzz = b.addTest(.{ .root_module = qpack_mod, .filters = fuzz_filters, .use_llvm = true });
     fuzz_step.dependOn(&b.addRunArtifact(qpack_fuzz).step);
+}
+
+fn addExampleServer(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    http3_mod: *std.Build.Module,
+    server_mod: *std.Build.Module,
+) void {
+    const build_step = b.step("example-server", "Build the example HTTP/3 server");
+    const run_step = b.step("run-example-server", "Run the example HTTP/3 server");
+    // Null on the pass that only finds out zquic has to be fetched.
+    const zquic = b.lazyDependency("zquic", .{ .target = target, .optimize = optimize }) orelse return;
+
+    const mod = b.createModule(.{
+        .root_source_file = b.path("examples/server.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("zquic", zquic.module("zquic"));
+    mod.addImport("http3", http3_mod);
+    mod.addImport("server", server_mod);
+    const exe = b.addExecutable(.{ .name = "example-server", .root_module = mod });
+    // zquic's connection is large, and Debug builds it on the stack.
+    exe.stack_size = 16 * 1024 * 1024;
+    build_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    run_step.dependOn(&run.step);
 }

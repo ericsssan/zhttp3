@@ -252,6 +252,48 @@ request rules. An invalid promise is left out and the response is still sent
 
 ---
 
+## Example server
+
+[`examples/server.zig`](examples/server.zig) is a small HTTP/3 server: a UDP
+socket loop over [zquic](https://github.com/ericsssan/zquic), with
+`http3.Connection`, the comptime router and the key/value handler. It is meant
+to show how the pieces fit, not to face the internet: it is single threaded,
+does no address validation, and takes 16 connections at a time.
+
+zquic is a lazy dependency, fetched only when building inside this repository.
+Projects that depend on zhttp3 do not fetch it.
+
+Create a self-signed P-256 certificate for `localhost`. The server reads an
+unencrypted PKCS#8 key (`BEGIN PRIVATE KEY`):
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout key.pem -out cert.pem -days 30 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost,IP:127.0.0.1
+```
+
+Run the server. It listens on `127.0.0.1:4433`; `--host` and `--port` change
+that:
+
+```sh
+zig build run-example-server -- --cert cert.pem --key key.pem
+```
+
+`zig build example-server` only builds it, to `zig-out/bin/example-server`.
+
+With a curl that supports HTTP/3 (`curl --version` lists `HTTP3`):
+
+```sh
+curl --http3-only --cacert cert.pem https://localhost:4433/healthz
+curl --http3-only --cacert cert.pem -d greeting=hello https://localhost:4433/v1/set
+curl --http3-only --cacert cert.pem "https://localhost:4433/v1/get?key=greeting"
+```
+
+SIGINT or SIGTERM sends GOAWAY, waits up to 2 s for the requests in flight and
+exits.
+
+---
+
 ## Roadmap
 
 | Phase | Scope | Status |

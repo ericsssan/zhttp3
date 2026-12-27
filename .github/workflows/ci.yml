@@ -24,7 +24,7 @@ jobs:
           version: 0.17.0
 
       - name: Check Zig formatting
-        run: zig fmt --check src build.zig build.zig.zon
+        run: zig fmt --check src examples build.zig build.zig.zon
 
       - name: Build
         run: zig build
@@ -54,3 +54,46 @@ jobs:
 
       - name: Cross-compile router tests for 32-bit Linux
         run: zig build check-router -Dtarget=x86-linux -j4
+
+  # The example server, built against the zquic revision in build.zig.zon.
+  example:
+    name: Example server smoke test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Build the example server
+        run: zig build example-server
+
+      # The runner's curl has no HTTP/3, so the test falls back to zquic's
+      # client, which is not part of the zquic package.
+      - name: Read the zquic revision
+        id: zquic
+        # An empty ref would check out zquic's default branch.
+        run: |
+          rev=$(sed -n 's|.*ericsssan/zquic#\([0-9a-f]\{40\}\).*|\1|p' build.zig.zon)
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ericsssan/zquic
+          ref: ${{ steps.zquic.outputs.rev }}
+          path: zquic-client
+
+      - name: Build the zquic client
+        working-directory: zquic-client
+        run: zig build
+
+      - name: Smoke test
+        timeout-minutes: 2
+        run: examples/smoke-test.sh zig-out/bin/example-server zquic-client/zig-out/bin/client
