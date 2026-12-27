@@ -59,6 +59,8 @@ jobs:
   example:
     name: Example server smoke test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 15
 
     steps:
