@@ -67,15 +67,23 @@ pub fn parseAll(input: []const u8) void {
     var pos: usize = 0;
     while (pos < input.len) {
         // Insert With Name Reference to a dynamic entry must insert that
-        // entry's name, even if making room evicts or moves it (#3).
+        // entry's name, and Duplicate its name and value, even if making room
+        // evicts or moves it (#3).
         var ref_name: [256]u8 = undefined;
+        var ref_value: [256]u8 = undefined;
         var ref_len: ?usize = null;
-        if (input[pos] & 0xc0 == 0x80) {
-            if (int.decode(input[pos..], 6)) |idx| {
+        var ref_value_len: ?usize = null;
+        const is_duplicate = input[pos] & 0xe0 == 0;
+        if (input[pos] & 0xc0 == 0x80 or is_duplicate) {
+            if (int.decode(input[pos..], if (is_duplicate) 5 else 6)) |idx| {
                 if (idx.value < table.insert_count) {
                     if (table.get(table.insert_count - 1 - idx.value)) |e| {
                         @memcpy(ref_name[0..e.name.len], e.name);
                         ref_len = e.name.len;
+                        if (is_duplicate) {
+                            @memcpy(ref_value[0..e.value.len], e.value);
+                            ref_value_len = e.value.len;
+                        }
                     }
                 }
             } else |_| {}
@@ -90,6 +98,10 @@ pub fn parseAll(input: []const u8) void {
                 @panic("processInstruction: inserted entry missing");
             if (!std.mem.eql(u8, newest.name, ref_name[0..len]))
                 @panic("processInstruction: wrong name for dynamic name reference");
+            if (ref_value_len) |value_len| {
+                if (!std.mem.eql(u8, newest.value, ref_value[0..value_len]))
+                    @panic("processInstruction: wrong value for Duplicate");
+            }
         }
     }
     checkHeaderBlock(input, &table, &fields, &strings);
@@ -190,6 +202,9 @@ const seeds = [_][]const u8{
     // the referenced entry.
     &.{ 0x3f, 0x45, 0x44, 'a', 'a', 'a', 'a', 0x00, 0x44, 'b', 'b', 'b', 'b', 0x00, 0x81, 0x00 },
     &.{ 0x3f, 0x45, 0x44, 'a', 'a', 'a', 'a', 0x00, 0x44, 'b', 'b', 'b', 'b', 0x00, 0x80, 0x01, 'x' },
+    // Capacity 76, two inserts that fill it, then duplicates of the entry the
+    // copy evicts (0x01) and of the one compaction moves (0x00).
+    &.{ 0x3f, 0x2d, 0x44, 'a', 'a', 'a', 'a', 0x02, '1', '1', 0x44, 'b', 'b', 'b', 'b', 0x02, '2', '2', 0x01, 0x00 },
 };
 
 /// Seeds in the format `std.testing.Smith.slice` reads when a fuzz test runs

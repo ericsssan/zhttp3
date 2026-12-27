@@ -4,6 +4,10 @@
 
 ### Added
 
+- `qpack.encoder_stream.processInstruction` decodes the Duplicate instruction
+  (RFC 9204 §4.3.4). (#15)
+- `qpack.encoder_stream.processBytes` applies every complete instruction in a
+  buffer and returns the bytes consumed. (#15)
 - `Connection.processUniStream` and `Connection.uniStreamClosed` handle the
   unidirectional streams the client opens, with a `connection.UniStream` (also
   `http3.UniStream`) per stream. They read the stream type, process the control
@@ -20,6 +24,13 @@
     QPACK_ENCODER_STREAM_ERROR.
 
 ### Changed (breaking)
+
+- `qpack.encoder_stream.Error.TableError` is replaced by `InvalidCapacity`,
+  `EntryTooLarge` and `OutOfSlots`, and `DynamicTable.insert` returns
+  `OutOfSlots` rather than `TableFull` when no slot is free.
+  `encoderStreamAction` maps `OutOfSlots` to H3_INTERNAL_ERROR and the other
+  two to QPACK_ENCODER_STREAM_ERROR. An insert that evicts no longer fails for
+  lack of a slot. (#15)
 
 - Push promises and response content follow RFC 9114 §§4.1.2 and 4.6 and
   RFC 9110. (#54)
@@ -127,9 +138,9 @@
   `fieldSectionSize` computes name + value + 32 per field. (#5)
 - QPACK encoder stream: a name or value string whose declared length exceeds
   the dynamic table capacity is rejected from its length prefix with
-  `error.StringTooLarge` (RFC 9204 §4.3.1, §4.3.2). The library does not
-  map it to an error code; the caller closes the connection with
-  QPACK_ENCODER_STREAM_ERROR (0x0201), instead of waiting for the bytes to be buffered. (#5)
+  `error.StringTooLarge` (RFC 9204 §3.2.2), instead of waiting for the bytes
+  to be buffered. `encoderStreamAction` maps it to
+  QPACK_ENCODER_STREAM_ERROR. (#5)
 - Control-stream and request-stream frame length limits were added in #33
   and #35; README now documents every limit. (#5)
 

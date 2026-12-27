@@ -195,7 +195,8 @@ buffered.
 | Encoded trailers, unknown payloads and frame headers other than the initial HEADERS (`Config.max_request_skipped_size`) | 16 KiB per request | `SkippedFramesTooLarge` → connection close with H3_EXCESSIVE_LOAD |
 | Decoded header or trailer section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge` → 431 or stream reset with H3_EXCESSIVE_LOAD |
 | Response / PUSH_PROMISE field section vs the peer's `max_field_section_size` | peer's setting | `PeerFieldSectionTooLarge`; `requestErrorCode` maps response failures to H3_INTERNAL_ERROR |
-| QPACK encoder-stream name/value string vs table capacity (RFC 9204 §4.3) | table capacity | `StringTooLarge`; the library does not map it, so the caller closes the connection with QPACK_ENCODER_STREAM_ERROR (0x0201) |
+| QPACK encoder-stream name/value string vs table capacity (RFC 9204 §4.3) | table capacity | `StringTooLarge`; `encoderStreamAction` maps it to QPACK_ENCODER_STREAM_ERROR |
+| QPACK dynamic table entries (`DynamicTable` slots) | the slots the caller provides | `OutOfSlots` → H3_INTERNAL_ERROR; `max_capacity / 32` slots are always enough |
 
 Notes:
 
