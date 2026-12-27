@@ -125,7 +125,7 @@ RFC 9204 §6.
 | `Connection.processUniStream`, `Connection.uniStreamClosed` | `connection.uniStreamAction(err)` |
 | `Connection.processControlBytes` | `connection.controlAction(err)` |
 | `Connection.processRequest`, `Connection.requestStarted` | `connection.requestAction(err, in_buf)` |
-| `qpack.encoder_stream.processInstruction` | `connection.encoderStreamAction(err)` |
+| `qpack.encoder_stream.processBytes`, `processInstruction` | `connection.encoderStreamAction(err)` |
 
 `controlErrorCode` and `requestErrorCode` return the code alone.
 
@@ -162,12 +162,20 @@ takes the request bytes and checks whether they end inside a frame.
 | Request stream at or above the GOAWAY ID (§5.2), from `requestStarted` | `RequestRejected` | H3_REQUEST_REJECTED, stream |
 | `requestStarted` called with a stream ID or in a state it does not accept | `ShutdownError` | H3_INTERNAL_ERROR, stream |
 
-For the QPACK encoder stream, `Incomplete` means the instruction has not
-fully arrived, and `encoderStreamAction` returns null. `Overflow`,
-`InvalidCode`, `EosInValue`, `BufferTooSmall`, `InvalidIndex`, `TableError`
-and `StringTooLarge` close the connection with QPACK_ENCODER_STREAM_ERROR.
-The Duplicate instruction (RFC 9204 §4.3.4) is not decoded yet:
-`processInstruction` returns `Incomplete` for it.
+For the QPACK encoder stream, `processBytes` applies every complete
+instruction and returns the bytes consumed. `processInstruction` applies one,
+and returns `Incomplete` until it has fully arrived, for which
+`encoderStreamAction` returns null.
+
+| Encoder-stream condition | Zig error | Wire code |
+|---|---|---|
+| Capacity above the advertised maximum (RFC 9204 §4.3.1) | `InvalidCapacity` | QPACK_ENCODER_STREAM_ERROR |
+| Entry larger than the table capacity (§3.2.2) | `EntryTooLarge`, `StringTooLarge`, `BufferTooSmall` | QPACK_ENCODER_STREAM_ERROR |
+| Invalid static index, or a dynamic entry that was evicted or never inserted (§2.2.3, §3.1) | `InvalidIndex` | QPACK_ENCODER_STREAM_ERROR |
+| Malformed integer or Huffman string | `Overflow`, `InvalidCode`, `EosInValue` | QPACK_ENCODER_STREAM_ERROR |
+| No free slot for an entry that fits the capacity | `OutOfSlots` | H3_INTERNAL_ERROR |
+
+A table with `max_capacity / 32` slots never returns `OutOfSlots`.
 
 ### Server Layer
 

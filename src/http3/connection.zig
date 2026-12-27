@@ -290,13 +290,12 @@ pub fn requestAction(err: Error, in_buf: []const u8) Action {
     };
 }
 
-/// The action to take after `qpack.encoder_stream.processInstruction` returns
-/// `err` (RFC 9204 §6), or null for `error.Incomplete`: keep the bytes and
-/// call again when more arrive. `scratch` must be at least the table capacity,
-/// as `processInstruction` requires.
-///
-/// `processInstruction` does not decode the Duplicate instruction (RFC 9204
-/// §4.3.4) yet and returns `error.Incomplete` for it, so this returns null.
+/// The action to take after `qpack.encoder_stream.processBytes` or
+/// `processInstruction` returns `err` (RFC 9204 §6), or null for
+/// `error.Incomplete`: keep the bytes and call again when more arrive.
+/// `scratch` must be at least the table's maximum capacity, as those functions
+/// require. `OutOfSlots` is a limit of the local table, so it closes the
+/// connection with H3_INTERNAL_ERROR.
 pub fn encoderStreamAction(err: qpack.encoder_stream.Error) ?Action {
     return switch (err) {
         error.Incomplete => null,
@@ -305,9 +304,11 @@ pub fn encoderStreamAction(err: qpack.encoder_stream.Error) ?Action {
         error.EosInValue,
         error.BufferTooSmall,
         error.InvalidIndex,
-        error.TableError,
+        error.InvalidCapacity,
+        error.EntryTooLarge,
         error.StringTooLarge,
         => .{ .close_connection = H3Error.qpack_encoder_stream_error },
+        error.OutOfSlots => .{ .close_connection = .internal_error },
     };
 }
 
@@ -4025,10 +4026,11 @@ test "requestAction: Incomplete depends on how the stream ends" {
 test "encoderStreamAction: errors close the connection, Incomplete waits" {
     const close = Action{ .close_connection = H3Error.qpack_encoder_stream_error };
     const errors = [_]qpack.encoder_stream.Error{
-        error.Overflow,     error.InvalidCode, error.EosInValue,     error.BufferTooSmall,
-        error.InvalidIndex, error.TableError,  error.StringTooLarge,
+        error.Overflow,     error.InvalidCode,     error.EosInValue,    error.BufferTooSmall,
+        error.InvalidIndex, error.InvalidCapacity, error.EntryTooLarge, error.StringTooLarge,
     };
     for (errors) |err| try std.testing.expectEqual(close, encoderStreamAction(err).?);
+    try std.testing.expectEqual(Action{ .close_connection = .internal_error }, encoderStreamAction(error.OutOfSlots).?);
     try std.testing.expectEqual(@as(?Action, null), encoderStreamAction(error.Incomplete));
 }
 

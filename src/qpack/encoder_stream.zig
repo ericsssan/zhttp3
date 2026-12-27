@@ -4,16 +4,19 @@
 // updating the local (decoder-side) copy of the dynamic table.
 //
 // Instruction formats (first byte determines type):
-//   §4.3.1  Insert With Name Reference  — bit7=1:  1 T [6-bit index] + value
-//   §4.3.2  Insert With Literal Name    — bit7=0, bit6=1:  01 H [5-bit len] + name + value
-//   §4.3.3  Set Dynamic Table Capacity  — bit7=0, bit6=0, bit5=1:  001 [5-bit capacity]
+//   §4.3.2  Insert With Name Reference  — bit7=1:  1 T [6-bit index] + value
+//   §4.3.3  Insert With Literal Name    — bit7=0, bit6=1:  01 H [5-bit len] + name + value
+//   §4.3.1  Set Dynamic Table Capacity  — bit7=0, bit6=0, bit5=1:  001 [5-bit capacity]
+//   §4.3.4  Duplicate                   — bit7=0, bit6=0, bit5=0:  000 [5-bit index]
 
 const std = @import("std");
 const static_table = @import("static_table.zig");
 const int = @import("int.zig");
 const huffman = @import("huffman.zig");
 const string = @import("string.zig");
-const DynamicTable = @import("dynamic_table.zig").DynamicTable;
+const dynamic_table = @import("dynamic_table.zig");
+const DynamicTable = dynamic_table.DynamicTable;
+const Entry = dynamic_table.Entry;
 
 pub const Error = error{
     /// Input is truncated.
@@ -24,15 +27,23 @@ pub const Error = error{
     InvalidCode,
     /// EOS symbol in a string value.
     EosInValue,
-    /// Scratch buffer too small for Huffman-decoded strings.
+    /// Scratch buffer too small. With a scratch buffer of at least the table
+    /// capacity, this means the entry is larger than the capacity.
     BufferTooSmall,
-    /// Name reference index out of range.
+    /// Reference to a static index that does not exist, or to a dynamic entry
+    /// that was evicted or never inserted (RFC 9204 §2.2.3, §3.1).
     InvalidIndex,
-    /// Dynamic table operation failed (entry too large or capacity exceeded).
-    TableError,
+    /// Set Dynamic Table Capacity above the maximum we advertised in
+    /// SETTINGS_QPACK_MAX_TABLE_CAPACITY (RFC 9204 §4.3.1).
+    InvalidCapacity,
+    /// Inserted entry is larger than the dynamic table capacity (§3.2.2).
+    EntryTooLarge,
+    /// The table has no free slot for an entry that fits its capacity. This is
+    /// a local limit, not a peer error: see `DynamicTable.Error.OutOfSlots`.
+    OutOfSlots,
     /// A name or value string declares a length larger than the dynamic
     /// table capacity, so the entry could never fit. Rejected from the length
-    /// prefix, before the string is buffered (RFC 9204 §4.3.1, §4.3.2;
+    /// prefix, before the string is buffered (RFC 9204 §3.2.2;
     /// QPACK_ENCODER_STREAM_ERROR; see `connection.encoderStreamAction`).
     StringTooLarge,
 };
@@ -49,10 +60,12 @@ fn checkStringLen(src: []const u8, capacity: usize) Error!void {
 ///
 /// `table`   – the decoder's copy of the dynamic table to update.
 /// `scratch` – temporary buffer for Huffman-decoded name/value strings and
-///             for copies of referenced dynamic-table names during insertion
-///             (must be ≥ table.capacity bytes).
+///             for copies of referenced dynamic-table entries during insertion
+///             (must be ≥ table.max_capacity bytes).
 ///
-/// Returns the number of bytes consumed from `buf`.
+/// Returns the number of bytes consumed from `buf`. `error.Incomplete` means
+/// the instruction has not fully arrived, and the table is unchanged: call
+/// again with these bytes and the ones that follow.
 pub fn processInstruction(
     buf: []const u8,
     table: *DynamicTable,
@@ -64,12 +77,55 @@ pub fn processInstruction(
         return insertWithNameRef(buf, table, scratch);
     } else if ((buf[0] & 0x40) != 0) {
         return insertWithLiteralName(buf, table, scratch);
-    } else {
+    } else if ((buf[0] & 0x20) != 0) {
         return setCapacity(buf, table);
+    } else {
+        return duplicate(buf, table, scratch);
     }
 }
 
-// §4.3.1  Insert With Name Reference
+/// Process every complete instruction in `buf`, in order, with the arguments
+/// of `processInstruction`.
+///
+/// Returns the number of bytes consumed. Drop those, and pass the rest again
+/// with the bytes that follow them. A buffer of
+/// 2 * table.max_capacity + 32 bytes holds any instruction that is accepted.
+///
+/// Any error is a connection error; close as `connection.encoderStreamAction`
+/// says. Instructions before the failing one have been applied, so the table
+/// and `buf` must not be used again.
+pub fn processBytes(
+    buf: []const u8,
+    table: *DynamicTable,
+    scratch: []u8,
+) Error!usize {
+    var pos: usize = 0;
+    while (pos < buf.len) {
+        pos += processInstruction(buf[pos..], table, scratch) catch |err| switch (err) {
+            error.Incomplete => break,
+            else => return err,
+        };
+    }
+    return pos;
+}
+
+/// Insert an entry whose name and value do not point into the table.
+fn insert(table: *DynamicTable, name: []const u8, value: []const u8) Error!void {
+    table.insert(name, value) catch |err| switch (err) {
+        error.TableFull => return error.EntryTooLarge,
+        error.OutOfSlots => return error.OutOfSlots,
+        error.InvalidCapacity => unreachable, // insert does not set the capacity
+    };
+}
+
+/// The dynamic entry at `relative` to the insert count, 0 being the newest
+/// (RFC 9204 §3.2.5).
+fn referencedEntry(table: *const DynamicTable, relative: u64) Error!Entry {
+    if (relative >= table.insert_count) return error.InvalidIndex;
+    return table.get(table.insert_count - 1 - relative) orelse error.InvalidIndex;
+}
+
+// §4.3.2  Insert With Name Reference
 //   1 T [6-bit name index] + value string (8-bit prefix)
 //   T=1: static table name  T=0: dynamic table name (relative index)
 fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error!usize {
@@ -89,10 +145,7 @@ fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error
             return error.InvalidIndex;
         break :blk entry.name;
     } else blk: {
-        // Relative index into current dynamic table (0 = most recent).
-        if (name_idx.value >= table.insert_count) return error.InvalidIndex;
-        const abs = table.insert_count - 1 - name_idx.value;
-        const entry = table.get(abs) orelse return error.InvalidIndex;
+        const entry = try referencedEntry(table, name_idx.value);
         // entry.name points into the table's own storage. Inserting may evict
         // entries and compact that storage — possibly evicting this very entry
         // — so copy the name out first (RFC 9204 §3.2.2).
@@ -107,11 +160,11 @@ fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error
     const val = try string.decode(buf[pos..], scratch[name_copy_len..]);
     pos += val.consumed;
 
-    table.insert(name, val.value) catch return error.TableError;
+    try insert(table, name, val.value);
     return pos;
 }
 
-// §4.3.2  Insert With Literal Name
+// §4.3.3  Insert With Literal Name
 //   01 H [5-bit name length] + name bytes + value string (8-bit prefix)
 //   H=1: name is Huffman-encoded
 fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) Error!usize {
@@ -140,18 +193,36 @@ fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) E
     const val = try string.decode(buf[pos..], scratch[str_pos..]);
     pos += val.consumed;
 
-    table.insert(name, val.value) catch return error.TableError;
+    try insert(table, name, val.value);
     return pos;
 }
 
-// §4.3.3  Set Dynamic Table Capacity
+// §4.3.1  Set Dynamic Table Capacity
 //   001 [5-bit capacity]
 fn setCapacity(buf: []const u8, table: *DynamicTable) Error!usize {
-    if ((buf[0] & 0x20) == 0) return error.Incomplete; // not 001xxxxx → malformed
     const cap = try int.decode(buf, 5);
-    const new_capacity = std.math.cast(usize, cap.value) orelse return error.TableError;
-    table.setCapacity(new_capacity) catch return error.TableError;
+    const new_capacity = std.math.cast(usize, cap.value) orelse return error.InvalidCapacity;
+    table.setCapacity(new_capacity) catch return error.InvalidCapacity;
     return cap.consumed;
+}
+
+// §4.3.4  Duplicate
+//   000 [5-bit relative index]
+fn duplicate(buf: []const u8, table: *DynamicTable, scratch: []u8) Error!usize {
+    const index = try int.decode(buf, 5);
+    const entry = try referencedEntry(table, index.value);
+
+    // Making room for the copy can evict the original or move it, so copy
+    // both strings out of the table first (RFC 9204 §3.2.2).
+    const len = entry.name.len + entry.value.len;
+    if (len > scratch.len) return error.BufferTooSmall;
+    const name = scratch[0..entry.name.len];
+    const value = scratch[entry.name.len..len];
+    @memcpy(name, entry.name);
+    @memcpy(value, entry.value);
+
+    try insert(table, name, value);
+    return index.consumed;
 }
 
 // ----------------------------------------------------------------------------
@@ -296,7 +367,7 @@ test "processInstruction: literal name length 2^64-1 returns StringTooLarge (#2,
     try std.testing.expectError(error.StringTooLarge, processInstruction(buf[0..n], &t, &scratch));
 }
 
-test "processInstruction: capacity 2^64-1 returns TableError (#2)" {
+test "processInstruction: capacity 2^64-1 returns InvalidCapacity (#2)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
@@ -307,7 +378,7 @@ test "processInstruction: capacity 2^64-1 returns TableError (#2)" {
     var buf: [16]u8 = undefined;
     const n = try int.encode(&buf, 5, std.math.maxInt(u64));
     buf[0] |= 0x20;
-    try std.testing.expectError(error.TableError, processInstruction(buf[0..n], &t, &scratch));
+    try std.testing.expectError(error.InvalidCapacity, processInstruction(buf[0..n], &t, &scratch));
 }
 
 // ---- Regression tests: name reference vs. eviction (#3) -------------------
@@ -395,4 +466,198 @@ test "processInstruction: literal name longer than capacity is rejected (#5)" {
     // Huge value length after a short literal name.
     const huge = [_]u8{ 0x41, 'x', 0x7f, 0xff, 0xff, 0xff, 0xff, 0x0f };
     try std.testing.expectError(error.StringTooLarge, processInstruction(&huge, &t, &scratch));
+}
+
+// ---- RFC 9204 Appendix B encoder stream ------------------------------------
+
+/// The encoder stream of B.2 to B.5, in order.
+const appendix_b = [_][]const u8{
+    // B.2: Set Dynamic Table Capacity 220, two inserts with static names.
+    "\x3f\xbd\x01" ++ "\xc0\x0fwww.example.com" ++ "\xc1\x0c/sample/path",
+    // B.3: Insert With Literal Name.
+    "\x4acustom-key\x0ccustom-value",
+    // B.4: Duplicate, relative index 2.
+    "\x02",
+    // B.5: Insert With Name Reference, dynamic relative index 1.
+    "\x81\x0dcustom-value2",
+};
+
+fn expectEntry(t: *const DynamicTable, absolute: u64, name: []const u8, value: []const u8) !void {
+    const e = t.get(absolute) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(name, e.name);
+    try std.testing.expectEqualStrings(value, e.value);
+}
+
+/// The dynamic table after B.5.
+fn expectAppendixBTable(t: *const DynamicTable) !void {
+    try std.testing.expectEqual(@as(u64, 5), t.insert_count);
+    try std.testing.expectEqual(@as(usize, 215), t.current_size);
+    try std.testing.expect(t.get(0) == null);
+    try expectEntry(t, 1, ":path", "/sample/path");
+    try expectEntry(t, 2, "custom-key", "custom-value");
+    try expectEntry(t, 3, ":authority", "www.example.com");
+    try expectEntry(t, 4, "custom-key", "custom-value2");
+}
+
+test "processBytes: RFC 9204 Appendix B encoder stream" {
+    var data: [220]u8 = undefined;
+    var slots: [6]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 220);
+    var scratch: [220]u8 = undefined;
+
+    const inserts = [_]u64{ 2, 3, 4, 5 };
+    const sizes = [_]usize{ 106, 160, 217, 215 };
+    for (appendix_b, inserts, sizes) |bytes, count, size| {
+        try std.testing.expectEqual(bytes.len, try processBytes(bytes, &t, &scratch));
+        try std.testing.expectEqual(count, t.insert_count);
+        try std.testing.expectEqual(size, t.current_size);
+    }
+    try expectAppendixBTable(&t);
+}
+
+test "processBytes: the Appendix B stream split at every pair of points" {
+    const stream = appendix_b[0] ++ appendix_b[1] ++ appendix_b[2] ++ appendix_b[3];
+    var data: [220]u8 = undefined;
+    var slots: [6]DynamicTable.Slot = undefined;
+    var scratch: [220]u8 = undefined;
+
+    for (0..stream.len + 1) |first| {
+        for (first..stream.len + 1) |second| {
+            var t = DynamicTable.init(&data, &slots, 220);
+            var pos: usize = 0;
+            for ([_]usize{ first, second, stream.len }) |end| {
+                pos += try processBytes(stream[pos..end], &t, &scratch);
+            }
+            try std.testing.expectEqual(stream.len, pos);
+            try expectAppendixBTable(&t);
+        }
+    }
+}
+
+test "processBytes: an error after complete instructions" {
+    var data: [220]u8 = undefined;
+    var slots: [6]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 220);
+    var scratch: [220]u8 = undefined;
+
+    try std.testing.expectError(error.InvalidIndex, processBytes("\xc1\x01/\x01", &t, &scratch));
+    try std.testing.expectEqual(@as(u64, 1), t.insert_count);
+}
+
+// ---- Duplicate (§4.3.4) -----------------------------------------------------
+
+test "processInstruction: Duplicate of an entry that the copy evicts" {
+    var data: [76]u8 = undefined;
+    var slots: [2]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 76);
+    var scratch: [76]u8 = undefined;
+
+    try t.insert("aaaa", "11"); // 38 bytes
+    try t.insert("bbbb", "22"); // 38 bytes, table and slots full
+    // Relative index 1 is "aaaa", the entry the copy evicts.
+    try std.testing.expectEqual(@as(usize, 1), try processInstruction("\x01", &t, &scratch));
+
+    try std.testing.expect(t.get(0) == null);
+    try expectEntry(&t, 1, "bbbb", "22");
+    try expectEntry(&t, 2, "aaaa", "11");
+}
+
+test "processInstruction: Duplicate of an entry that moves during eviction" {
+    var data: [76]u8 = undefined;
+    var slots: [2]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 76);
+    var scratch: [76]u8 = undefined;
+
+    try t.insert("aaaa", "11");
+    try t.insert("bbbb", "22");
+    // Relative index 0 is "bbbb", which compaction moves to offset 0.
+    _ = try processInstruction("\x00", &t, &scratch);
+
+    try expectEntry(&t, 1, "bbbb", "22");
+    try expectEntry(&t, 2, "bbbb", "22");
+}
+
+test "processInstruction: Duplicate of the only entry that fits" {
+    var data: [38]u8 = undefined;
+    var slots: [1]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 38);
+    var scratch: [38]u8 = undefined;
+
+    try t.insert("aaaa", "11");
+    _ = try processInstruction("\x00", &t, &scratch);
+
+    try std.testing.expectEqual(@as(u64, 2), t.insert_count);
+    try expectEntry(&t, 1, "aaaa", "11");
+}
+
+test "processInstruction: Duplicate with a multi-byte index" {
+    var data: [2048]u8 = undefined;
+    var slots: [64]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 2048);
+    var scratch: [2048]u8 = undefined;
+
+    try t.insert("first", "1");
+    for (0..40) |_| try t.insert("x", "");
+    // Relative index 40 = 31 + 9.
+    try std.testing.expectError(error.Incomplete, processInstruction("\x1f", &t, &scratch));
+    try std.testing.expectEqual(@as(usize, 2), try processInstruction("\x1f\x09", &t, &scratch));
+    try expectEntry(&t, 41, "first", "1");
+}
+
+test "processInstruction: references to missing entries return InvalidIndex" {
+    var data: [68]u8 = undefined;
+    var slots: [4]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 68);
+    var scratch: [68]u8 = undefined;
+
+    // Empty table.
+    try std.testing.expectError(error.InvalidIndex, processInstruction("\x00", &t, &scratch));
+    for (0..3) |_| try t.insert("a", "1"); // the first is evicted
+    // Relative index 2 was evicted, 3 was never inserted.
+    try std.testing.expectError(error.InvalidIndex, processInstruction("\x02", &t, &scratch));
+    try std.testing.expectError(error.InvalidIndex, processInstruction("\x03", &t, &scratch));
+    try std.testing.expectError(error.InvalidIndex, processInstruction("\x82\x00", &t, &scratch));
+    try std.testing.expectEqual(@as(u64, 3), t.insert_count);
+}
+
+// ---- Capacity and slot limits -----------------------------------------------
+
+test "processInstruction: capacity above the maximum returns InvalidCapacity" {
+    var data: [220]u8 = undefined;
+    var slots: [6]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 220);
+    var scratch: [220]u8 = undefined;
+
+    // 221 = 31 + 190.
+    try std.testing.expectError(error.InvalidCapacity, processInstruction("\x3f\xbe\x01", &t, &scratch));
+}
+
+test "processInstruction: entry larger than the capacity returns EntryTooLarge" {
+    var data: [64]u8 = undefined;
+    var slots: [2]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 64);
+    var scratch: [64]u8 = undefined;
+
+    // Name and value each within 64 bytes, 33 bytes together.
+    const long: [23]u8 = @splat('a');
+    const longer: [28]u8 = @splat('a');
+    try std.testing.expectError(error.EntryTooLarge, processInstruction("\x4a0123456789\x17" ++ long, &t, &scratch));
+    // Static name ":path" (5) and a 28-byte value.
+    try std.testing.expectError(error.EntryTooLarge, processInstruction("\xc1\x1c" ++ longer, &t, &scratch));
+    // Nothing fits after the capacity drops to 0.
+    _ = try processInstruction("\x20", &t, &scratch);
+    try std.testing.expectError(error.EntryTooLarge, processInstruction("\xc1\x00", &t, &scratch));
+}
+
+test "processInstruction: no free slot returns OutOfSlots" {
+    var data: [220]u8 = undefined;
+    var slots: [1]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 220);
+    var scratch: [220]u8 = undefined;
+
+    _ = try processInstruction("\xc1\x01/", &t, &scratch);
+    for ([_][]const u8{ "\xc1\x01/", "\x41a\x00", "\x80\x00", "\x00" }) |bytes| {
+        try std.testing.expectError(error.OutOfSlots, processInstruction(bytes, &t, &scratch));
+    }
+    try std.testing.expectEqual(@as(u64, 1), t.insert_count);
 }

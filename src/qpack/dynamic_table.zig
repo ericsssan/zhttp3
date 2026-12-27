@@ -26,6 +26,9 @@ pub const Entry = struct {
 pub const Error = error{
     /// The entry alone exceeds the current table capacity.
     TableFull,
+    /// The entry fits the capacity, but every slot is in use. A table needs
+    /// max_capacity / 32 slots to hold any set of entries its capacity allows.
+    OutOfSlots,
     /// new_capacity > max_capacity.
     InvalidCapacity,
 };
@@ -78,7 +81,9 @@ pub const DynamicTable = struct {
     }
 
     /// Insert a new entry, evicting oldest entries as needed to make room.
-    /// Returns error.TableFull if entry_size > capacity (can never fit).
+    /// Returns error.TableFull if entry_size > capacity (can never fit), and
+    /// error.OutOfSlots if no slot is free and making room by size would not
+    /// free one. The table is unchanged after either error.
     ///
     /// `name` and `value` must not point into this table's storage (for
     /// example, slices returned by get()): eviction compacts that storage
@@ -89,7 +94,9 @@ pub const DynamicTable = struct {
         std.debug.assert(!self.aliases(name) and !self.aliases(value));
         const entry_size = name.len + value.len + 32;
         if (entry_size > self.capacity) return error.TableFull;
-        if (self.slot_count >= self.slots.len) return error.TableFull;
+        // An eviction frees a slot, so a full ring matters only without one.
+        if (self.slot_count >= self.slots.len and self.current_size + entry_size <= self.capacity)
+            return error.OutOfSlots;
 
         while (self.current_size + entry_size > self.capacity) self.evictOldest();
 
@@ -271,6 +278,30 @@ test "entry too large returns TableFull" {
     // 35-byte name alone makes entry_size > 64 - ... well: 35+0+32 = 67 > 64
     const big_name: [33]u8 = @splat('a'); // 33 + 0 + 32 = 65 > 64
     try std.testing.expectError(error.TableFull, t.insert(&big_name, ""));
+}
+
+test "a full slot ring still accepts an insert that evicts" {
+    var data: [68]u8 = undefined;
+    var slots: [2]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 68);
+
+    try t.insert("a", "1");
+    try t.insert("b", "2"); // both slots used, 68 of 68 bytes
+    try t.insert("c", "3");
+
+    try std.testing.expectEqualStrings("b", t.get(1).?.name);
+    try std.testing.expectEqualStrings("c", t.get(2).?.name);
+}
+
+test "no free slot returns OutOfSlots and leaves the table unchanged" {
+    var data: [512]u8 = undefined;
+    var slots: [1]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 512);
+
+    try t.insert("a", "1");
+    try std.testing.expectError(error.OutOfSlots, t.insert("b", "2"));
+    try std.testing.expectEqual(@as(u64, 1), t.insert_count);
+    try std.testing.expectEqualStrings("a", t.get(0).?.name);
 }
 
 test "multiple inserts and evictions preserve data integrity" {
