@@ -30,8 +30,9 @@
   `OutOfSlots` rather than `TableFull` when no slot is free.
   `encoderStreamAction` maps `OutOfSlots` to H3_INTERNAL_ERROR and the other
   two to QPACK_ENCODER_STREAM_ERROR. An insert that evicts no longer fails for
-  lack of a slot. (#15)
-
+  lack of a slot. (#15) The `scratch` buffer passed to
+  `qpack.encoder_stream.processInstruction` must now be at least
+  `table.max_capacity` bytes (previously `table.capacity`).
 - Push promises and response content follow RFC 9114 §§4.1.2 and 4.6 and
   RFC 9110. (#54)
   - A push promise must be GET or HEAD, carry `:scheme` and `:authority` in
