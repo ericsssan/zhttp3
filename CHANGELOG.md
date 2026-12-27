@@ -4,6 +4,10 @@
 
 ### Added
 
+- `examples/server.zig`, an HTTP/3 server on zquic using `http3.Connection`,
+  the router and the key/value handler. `zig build example-server` builds it
+  and `zig build run-example-server` runs it. zquic is a lazy dependency that
+  packages depending on zhttp3 do not fetch. (#17)
 - `qpack.encoder_stream.processInstruction` decodes the Duplicate instruction
   (RFC 9204 §4.3.4). (#15)
 - `qpack.encoder_stream.processBytes` applies every complete instruction in a

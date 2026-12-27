@@ -4,7 +4,11 @@
     .version = "0.0.1",
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        // .zquic = .{ .url = "...", .hash = "..." },
+        .zquic = .{
+            .url = "git+https://github.com/ericsssan/zquic#daa0c5cd860a4a8937321c907c10adef44c8fd5f",
+            .hash = "zquic-0.0.1-W9Pp5nEAHQC_qq1ynzRlbexvfwWV7BNINjD-nBnjbJBQ",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",
