@@ -45,7 +45,13 @@ pub const Error = error{
 /// The capacity starts at zero (RFC 9204 §3.2.3), so nothing can be inserted
 /// until it is raised. A decoder's table is raised by the peer's Set Dynamic
 /// Table Capacity instruction (`encoder_stream.processInstruction`). An encoder
-/// calls `setCapacity` and sends that instruction to its peer.
+/// calls `setCapacity` and also sends that instruction on its encoder stream
+/// before its first insert there; otherwise a zhttp3 decoder rejects the insert,
+/// and `connection.encoderStreamAction` gives QPACK_ENCODER_STREAM_ERROR. There
+/// is no writer for the instruction; with `cap` the new capacity:
+///
+///   const len = try qpack.int.encode(&buf, 5, cap);
+///   buf[0] |= 0x20; // send buf[0..len]
 ///
 /// Slices returned by get() are valid until the referenced entry is evicted.
 pub const DynamicTable = struct {
