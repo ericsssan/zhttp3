@@ -29,6 +29,9 @@
 
 ### Changed (breaking)
 
+- `qpack.DynamicTable.init` starts with capacity 0 instead of `max_capacity`
+  (RFC 9204 §3.2.3). Call `setCapacity` before `insert`. A table filled by the
+  peer's encoder stream gets its capacity from Set Dynamic Table Capacity. (#63)
 - `qpack.encoder_stream.Error.TableError` is replaced by `InvalidCapacity`,
   `EntryTooLarge` and `OutOfSlots`, and `DynamicTable.insert` returns
   `OutOfSlots` rather than `TableFull` when no slot is free.
