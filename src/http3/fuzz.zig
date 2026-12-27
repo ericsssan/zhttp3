@@ -258,6 +258,82 @@ test "fuzz: control stream" {
 }
 
 // ----------------------------------------------------------------------------
+// Unidirectional streams
+// ----------------------------------------------------------------------------
+
+/// What a peer's unidirectional streams left behind.
+const UniOutcome = struct {
+    kinds: [4]connection.UniStream.Kind,
+    err: ?connection.UniStreamError,
+    used: [4]usize,
+};
+
+/// Deliver each part of `input`, split at 0xff, on its own stream in pieces of
+/// `chunk` bytes. A stream after an odd-numbered one is closed first.
+fn runUniStreams(input: []const u8, chunk: usize) !UniOutcome {
+    var conn = newControlConn();
+    var out: UniOutcome = .{ .kinds = @splat(.pending), .err = null, .used = @splat(0) };
+    var parts = std.mem.splitScalar(u8, input, 0xff);
+    for (&out.kinds, &out.used, 0..) |*kind, *used, i| {
+        const part = parts.next() orelse break;
+        var uni: connection.UniStream = .{};
+        defer kind.* = uni.kind;
+        var end: usize = 0;
+        while (end < part.len) {
+            end = @min(end + chunk, part.len);
+            const n = conn.processUniStream(&uni, part[used.*..end]) catch |err| {
+                out.err = err;
+                break;
+            };
+            try testing.expect(n <= end - used.*);
+            used.* += n;
+        }
+        if (out.err == null and i % 2 == 1) {
+            conn.uniStreamClosed(&uni) catch |err| {
+                out.err = err;
+            };
+        }
+        if (out.err) |err| {
+            _ = connection.uniStreamAction(err);
+            try testing.expectError(err, conn.processUniStream(&uni, ""));
+            break;
+        }
+    }
+    return out;
+}
+
+fn checkUniStreams(input: []const u8) !void {
+    const whole = try runUniStreams(input, @max(input.len, 1));
+    for ([_]usize{ 1, 3, 7 }) |chunk| {
+        const split = try runUniStreams(input, chunk);
+        try testing.expectEqual(whole.err, split.err);
+        // After an error, how much was used up depends on the split.
+        if (whole.err == null) try testing.expectEqual(whole, split);
+    }
+}
+
+const uni_seeds = [_][]const u8{
+    // Control, an unknown type, then QPACK encoder and decoder.
+    [_]u8{0x00} ++ empty_settings ++ [_]u8{ 0xff, 0x21, 'z', 0xff, 0x02, 0x20 },
+    &.{ 0x21, 0xff, 0x40, 0x03, 0xff, 0x80, 0x00 },
+    // Errors: two control streams, a push stream, a closed encoder stream.
+    [_]u8{0x00} ++ empty_settings ++ [_]u8{ 0xff, 0x00 },
+    &.{ 0x01, 0x00 },
+    &.{ 0x21, 0xff, 0x02 },
+};
+const uni_corpus = smithCorpus(&uni_seeds);
+
+fn fuzzUniStreams(_: void, smith: *testing.Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    const len = smith.slice(&buf);
+    try checkUniStreams(buf[0..len]);
+}
+
+test "fuzz: unidirectional streams" {
+    try testing.fuzz({}, fuzzUniStreams, .{ .corpus = &uni_corpus });
+}
+
+// ----------------------------------------------------------------------------
 // Request stream
 // ----------------------------------------------------------------------------
 

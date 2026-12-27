@@ -122,6 +122,7 @@ RFC 9204 §6.
 
 | Errors from | Action |
 |---|---|
+| `Connection.processUniStream`, `Connection.uniStreamClosed` | `connection.uniStreamAction(err)` |
 | `Connection.processControlBytes` | `connection.controlAction(err)` |
 | `Connection.processRequest`, `Connection.requestStarted` | `connection.requestAction(err, in_buf)` |
 | `qpack.encoder_stream.processInstruction` | `connection.encoderStreamAction(err)` |
