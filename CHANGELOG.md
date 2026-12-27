@@ -4,6 +4,13 @@
 
 ### Added
 
+- `Connection.processUniStream` and `Connection.uniStreamClosed` handle the
+  unidirectional streams the client opens, with a `connection.UniStream` (also
+  `http3.UniStream`) per stream. They read the stream type, process the control
+  stream, identify the QPACK encoder and decoder streams, discard unknown and
+  reserved types, and enforce one of each critical stream, no client push
+  streams and no critical-stream closure (RFC 9114 §6.2, RFC 9204 §4.2).
+  `connection.uniStreamAction` gives the code to close with. (#14)
 - `connection.Action` (also `http3.Action`) says whether a failure closes the
   connection or resets the request stream, and with which code. (#10)
   - `controlAction` covers `processControlBytes`, and `requestAction` covers

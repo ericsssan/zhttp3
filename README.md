@@ -69,7 +69,33 @@ read the client's [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218) Priority
 header as a `server.Priority`. Urgency ranges from 0 (highest) to 7 (lowest).
 The defaults are urgency 3 and incremental false.
 
-After feeding the client control stream to `processControlBytes`, use
+Pass every unidirectional stream the client opens to the connection. Keep a
+`http3.UniStream` per stream:
+
+```zig
+var uni: http3.UniStream = .{};
+
+// When data arrives. Drop the first `n` bytes and pass the rest again with
+// what follows.
+const n = try conn.processUniStream(&uni, buffered);
+
+// When the client closes (FIN) or resets the stream.
+try conn.uniStreamClosed(&uni);
+```
+
+`processUniStream` reads the stream type and handles the control stream. On a
+`.qpack_encoder` or `.qpack_decoder` stream it uses up only the type: drop the
+instruction bytes after it, as the connection's QPACK is static-only. On an
+`.ignored` stream (an unknown or reserved type) it discards everything, and you
+may send STOP_SENDING with H3_STREAM_CREATION_ERROR. On an error, close the
+connection as `connection.uniStreamAction(err)` says: a second control,
+encoder or decoder stream and a push stream are H3_STREAM_CREATION_ERROR, and
+closing the control or a QPACK stream is H3_CLOSED_CRITICAL_STREAM (RFC 9114
+§6.2, RFC 9204 §4.2). Also close with H3_CLOSED_CRITICAL_STREAM if the client
+sends STOP_SENDING for your control or QPACK stream. Set the QUIC transport
+parameters to allow the client at least three unidirectional streams.
+
+After the client's control stream has been processed, use
 `conn.requestPriorityUpdate(stream_id)` to look up the last valid request-stream
 `PRIORITY_UPDATE` hint. This optional hint is separate from the Priority header
 that `Request.priority()` reads. The embedder decides how to use these values
@@ -136,7 +162,9 @@ the handler has run, and reset the stream with H3_INTERNAL_ERROR.
 off at FIN, and otherwise, with HEADERS missing, resets the stream with
 H3_REQUEST_INCOMPLETE.
 
-For the control stream use `connection.controlAction(err)`, and for QPACK
+For the client's unidirectional streams use `connection.uniStreamAction(err)`
+(`connection.controlAction(err)` if you call `processControlBytes` yourself),
+and for QPACK
 encoder stream errors `connection.encoderStreamAction(err)`. DESIGN.md lists
 every mapping.
 
@@ -149,8 +177,9 @@ H3_EXCESSIVE_LOAD, once its byte count exceeds
 (about 96 KiB by default). No accepted request is longer. The 16 bytes cover
 the maximum type and length prefix of the initial HEADERS frame.
 
-Control-stream payload limits are checked by `processControlBytes` from each
-frame's length prefix, before the payload is buffered.
+Control-stream payload limits are checked by `processUniStream` and
+`processControlBytes` from each frame's length prefix, before the payload is
+buffered.
 
 | Limit | Default | Over the limit |
 |-------|---------|----------------|
@@ -158,6 +187,7 @@ frame's length prefix, before the payload is buffered.
 | Control-stream SETTINGS payload (`max_settings_payload_len`) | 16 KiB | `SettingsTooLarge` → H3_EXCESSIVE_LOAD |
 | GOAWAY / MAX_PUSH_ID / CANCEL_PUSH payload | 8 bytes | `InvalidFrame` → H3_FRAME_ERROR |
 | Unknown control-stream frames | skipped as they arrive | never buffered |
+| Unknown or reserved unidirectional streams | discarded as they arrive | never buffered; the connection keeps nothing per stream |
 | Initial request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` → 431 or stream reset with H3_EXCESSIVE_LOAD |
 | Decoded field count (`Config.max_header_fields`) | 64 per header or trailer section | `TooManyHeaders` → 431 or stream reset with H3_EXCESSIVE_LOAD |
 | Huffman-decoded names and values (`Config.max_header_string_buf`) | 4 KiB per header or trailer section | `TooManyHeaders` → 431 or stream reset with H3_EXCESSIVE_LOAD |

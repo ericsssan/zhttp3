@@ -4,6 +4,7 @@
 //
 //   QPACK encode/decode  (static-only; dynamic table is future work)
 //   Control stream       SETTINGS exchange, MAX_PUSH_ID, GOAWAY processing
+//   Peer uni streams     stream type dispatch and critical-stream rules
 //   Request streams      HEADERS+DATA → Request → handler → response wire bytes
 //   Server push          PUSH_PROMISE frames + push stream opening
 //   Shutdown             GOAWAY state machine
@@ -212,6 +213,44 @@ pub fn controlErrorCode(err: ControlError) H3Error {
         error.InvalidId => .id_error,
         error.SettingsTooLarge, error.PriorityUpdateTooLarge => .excessive_load,
     };
+}
+
+/// State of one unidirectional stream opened by the peer. Keep one, starting
+/// as `.{}`, for each such stream and pass it to `processUniStream` and
+/// `uniStreamClosed`.
+pub const UniStream = struct {
+    kind: Kind = .pending,
+
+    pub const Kind = enum {
+        /// The stream type has not fully arrived.
+        pending,
+        control,
+        qpack_encoder,
+        qpack_decoder,
+        /// An unknown or reserved type. Its data is discarded. The transport
+        /// may also send STOP_SENDING with H3_STREAM_CREATION_ERROR.
+        ignored,
+    };
+};
+
+/// Errors `processUniStream` and `uniStreamClosed` can return. Every one is a
+/// connection error: see `uniStreamAction`.
+pub const UniStreamError = ControlError || error{
+    /// The peer opened a second control, QPACK encoder or QPACK decoder
+    /// stream, or a push stream.
+    StreamCreation,
+    /// The peer closed or reset its control or QPACK stream.
+    ClosedCriticalStream,
+};
+
+/// The action to take after `processUniStream` or `uniStreamClosed` returns
+/// `err`.
+pub fn uniStreamAction(err: UniStreamError) Action {
+    return .{ .close_connection = switch (err) {
+        error.StreamCreation => .stream_creation_error,
+        error.ClosedCriticalStream => .closed_critical_stream,
+        else => |e| controlErrorCode(e),
+    } };
 }
 
 /// What the transport does about a failure — RFC 9114 §8.
@@ -641,6 +680,15 @@ pub fn Connection(comptime cfg: Config) type {
         /// close, so every later call returns it and applies nothing.
         control_error: ?ControlError = null,
 
+        // ---- Peer unidirectional streams ------------------------------------
+
+        /// Set once the peer has opened each critical stream.
+        peer_control_stream: bool = false,
+        peer_qpack_encoder_stream: bool = false,
+        peer_qpack_decoder_stream: bool = false,
+        /// First error `processUniStream` or `uniStreamClosed` returned.
+        uni_stream_error: ?UniStreamError = null,
+
         /// Optional cumulative client-initiated bidirectional stream limit
         /// advertised by the transport. Update this when that limit increases.
         max_client_request_streams: ?u64 = null,
@@ -873,6 +921,90 @@ pub fn Connection(comptime cfg: Config) type {
                 self.request_priority_update_count += 1;
             }
             entries[self.request_priority_update_count - 1] = .{ .stream_id = id.value, .priority = priority };
+        }
+
+        // ---- Unidirectional streams -----------------------------------------
+
+        /// Process bytes received on a unidirectional stream the peer opened:
+        /// read the stream type (RFC 9114 §6.2) and, on the control stream,
+        /// the frames after it.
+        ///
+        /// Returns how many bytes of `buf` are used up. Drop those, and pass
+        /// the rest again with the bytes that follow them. A partial stream
+        /// type (at most 7 bytes) uses up nothing.
+        ///
+        /// What happens next depends on `stream.kind`:
+        ///   control        frames are handled as by `processControlBytes`.
+        ///   qpack_encoder, qpack_decoder
+        ///                  only the type is used up. The bytes after it are
+        ///                  QPACK instructions for the caller to take. This
+        ///                  connection's QPACK is static-only and does not
+        ///                  read them, so they can be dropped.
+        ///   ignored        everything is used up.
+        ///
+        /// Data that arrives with FIN is passed here first, then the closure
+        /// to `uniStreamClosed`.
+        ///
+        /// Any error is a connection error; close with `uniStreamAction(err)`.
+        /// It is sticky: later calls to this and `uniStreamClosed` return it.
+        pub fn processUniStream(self: *Self, stream: *UniStream, buf: []const u8) UniStreamError!usize {
+            try self.checkUniStreamState();
+            var pos: usize = 0;
+            if (stream.kind == .pending) {
+                const stream_type = varint.decode(buf) catch return 0;
+                pos = stream_type.consumed;
+                stream.kind = self.openUniStream(stream_type.value) catch |err|
+                    return self.failUniStream(err);
+            }
+            return switch (stream.kind) {
+                .pending => unreachable,
+                .control => pos + (self.processControlBytes(buf[pos..]) catch |err|
+                    return self.failUniStream(err)),
+                .qpack_encoder, .qpack_decoder => pos,
+                .ignored => buf.len,
+            };
+        }
+
+        /// Report that the peer closed (FIN) or reset a unidirectional stream
+        /// it opened. Closing the control or a QPACK stream is
+        /// error.ClosedCriticalStream (RFC 9114 §6.2.1, RFC 9204 §4.2); any
+        /// other stream may close, including before its type has arrived.
+        ///
+        /// This covers the peer's streams. A STOP_SENDING for our own control
+        /// or QPACK stream closes a critical stream too: close the connection
+        /// with H3_CLOSED_CRITICAL_STREAM.
+        pub fn uniStreamClosed(self: *Self, stream: *const UniStream) UniStreamError!void {
+            try self.checkUniStreamState();
+            switch (stream.kind) {
+                .control, .qpack_encoder, .qpack_decoder => return self.failUniStream(error.ClosedCriticalStream),
+                .pending, .ignored => {},
+            }
+        }
+
+        fn checkUniStreamState(self: *const Self) UniStreamError!void {
+            if (self.uni_stream_error) |err| return err;
+            if (self.control_error) |err| return err;
+        }
+
+        fn failUniStream(self: *Self, err: UniStreamError) UniStreamError {
+            self.uni_stream_error = err;
+            return err;
+        }
+
+        fn openUniStream(self: *Self, stream_type: u64) UniStreamError!UniStream.Kind {
+            const kind: UniStream.Kind, const opened: *bool = switch (stream_type) {
+                stream_mod.StreamType.control => .{ .control, &self.peer_control_stream },
+                stream_mod.StreamType.qpack_encoder => .{ .qpack_encoder, &self.peer_qpack_encoder_stream },
+                stream_mod.StreamType.qpack_decoder => .{ .qpack_decoder, &self.peer_qpack_decoder_stream },
+                // Only a server pushes — RFC 9114 §6.2.2.
+                stream_mod.StreamType.push => return error.StreamCreation,
+                // Unknown and reserved types are not errors — §6.2, §6.2.3.
+                else => return .ignored,
+            };
+            // At most one of each — RFC 9114 §6.2.1, RFC 9204 §4.2.
+            if (opened.*) return error.StreamCreation;
+            opened.* = true;
+            return kind;
         }
 
         // ---- Request stream processing --------------------------------------
@@ -3898,4 +4030,184 @@ test "encoderStreamAction: errors close the connection, Incomplete waits" {
     };
     for (errors) |err| try std.testing.expectEqual(close, encoderStreamAction(err).?);
     try std.testing.expectEqual(@as(?Action, null), encoderStreamAction(error.Incomplete));
+}
+
+// -- peer unidirectional streams (RFC 9114 §6.2, RFC 9204 §4.2) ---------------
+
+/// Stream type 0x00, an empty SETTINGS frame, then MAX_PUSH_ID 9.
+const control_stream_bytes = [_]u8{ 0x00, 0x04, 0x00, 0x0d, 0x01, 0x09 };
+
+/// `value` as a varint of `len` bytes, minimal or not.
+fn wideVarint(buf: *[8]u8, value: u64, len: usize) []const u8 {
+    std.mem.writeInt(u64, buf, value, .big);
+    const out = buf[8 - len ..];
+    out[0] |= @as(u8, std.math.log2_int(usize, len)) << 6;
+    return out;
+}
+
+/// Deliver `bytes` in `chunk`-sized pieces, keeping what is not used up, as a
+/// transport adapter does. Returns the number of bytes still held.
+fn feedUniStream(conn: *DefaultConn, uni: *UniStream, bytes: []const u8, chunk: usize) UniStreamError!usize {
+    var start: usize = 0;
+    var end: usize = 0;
+    while (end < bytes.len) {
+        end = @min(end + chunk, bytes.len);
+        start += try conn.processUniStream(uni, bytes[start..end]);
+    }
+    return bytes.len - start;
+}
+
+fn openPeerStream(conn: *DefaultConn, stream_type: u8) !UniStream {
+    var uni: UniStream = .{};
+    try std.testing.expectEqual(1, try conn.processUniStream(&uni, &.{stream_type}));
+    return uni;
+}
+
+test "processUniStream: routes each stream type, in every varint length and split" {
+    const cases = [_]struct { type: u64, kind: UniStream.Kind }{
+        .{ .type = 0x00, .kind = .control },
+        .{ .type = 0x02, .kind = .qpack_encoder },
+        .{ .type = 0x03, .kind = .qpack_decoder },
+        .{ .type = 0x21, .kind = .ignored },
+    };
+    for (cases) |c| {
+        for ([_]usize{ 1, 2, 4, 8 }) |len| {
+            var type_buf: [8]u8 = undefined;
+            const bytes = wideVarint(&type_buf, c.type, len);
+            for (0..len) |split| {
+                var conn: DefaultConn = .{};
+                var uni: UniStream = .{};
+                try std.testing.expectEqual(0, try conn.processUniStream(&uni, bytes[0..split]));
+                try std.testing.expectEqual(.pending, uni.kind);
+                try std.testing.expectEqual(len, try conn.processUniStream(&uni, bytes));
+                try std.testing.expectEqual(c.kind, uni.kind);
+            }
+        }
+    }
+}
+
+test "processUniStream: handles control frames split at any boundary" {
+    var type_buf: [8]u8 = undefined;
+    for ([_]usize{ 1, 2, 4, 8 }) |len| {
+        var bytes: [16]u8 = undefined;
+        const type_bytes = wideVarint(&type_buf, 0, len);
+        @memcpy(bytes[0..len], type_bytes);
+        @memcpy(bytes[len..][0 .. control_stream_bytes.len - 1], control_stream_bytes[1..]);
+        const all = bytes[0 .. len + control_stream_bytes.len - 1];
+
+        for (1..all.len + 1) |chunk| {
+            var conn: DefaultConn = .{};
+            var uni: UniStream = .{};
+            try std.testing.expectEqual(0, try feedUniStream(&conn, &uni, all, chunk));
+            try std.testing.expect(conn.peer_settings_received);
+            try std.testing.expectEqual(@as(?u64, 9), conn.max_push_id);
+        }
+    }
+}
+
+test "processUniStream: control stream errors are reported and sticky" {
+    var conn: DefaultConn = .{};
+    var uni: UniStream = .{};
+    // MAX_PUSH_ID before SETTINGS.
+    try std.testing.expectError(error.MissingSettings, conn.processUniStream(&uni, &.{ 0x00, 0x0d, 0x01, 0x09 }));
+    try std.testing.expectEqual(
+        Action{ .close_connection = .missing_settings },
+        uniStreamAction(error.MissingSettings),
+    );
+    var other: UniStream = .{};
+    try std.testing.expectError(error.MissingSettings, conn.processUniStream(&other, &.{0x02}));
+    try std.testing.expectError(error.MissingSettings, conn.uniStreamClosed(&uni));
+}
+
+test "processUniStream: a second control, encoder or decoder stream is refused" {
+    for ([_]u8{ 0x00, 0x02, 0x03 }) |stream_type| {
+        var conn: DefaultConn = .{};
+        var first = try openPeerStream(&conn, stream_type);
+        var second: UniStream = .{};
+        try std.testing.expectError(error.StreamCreation, conn.processUniStream(&second, &.{stream_type}));
+        try std.testing.expectError(error.StreamCreation, conn.processUniStream(&first, ""));
+        try std.testing.expectError(error.StreamCreation, conn.uniStreamClosed(&second));
+    }
+}
+
+test "processUniStream: one of each critical stream is accepted" {
+    var conn: DefaultConn = .{};
+    for ([_]u8{ 0x03, 0x00, 0x02 }) |stream_type| _ = try openPeerStream(&conn, stream_type);
+}
+
+test "processUniStream: a push stream from the client is refused" {
+    var type_buf: [8]u8 = undefined;
+    for ([_]usize{ 1, 2, 4, 8 }) |len| {
+        var conn: DefaultConn = .{};
+        var uni: UniStream = .{};
+        const bytes = wideVarint(&type_buf, 0x01, len);
+        try std.testing.expectError(error.StreamCreation, conn.processUniStream(&uni, bytes));
+    }
+}
+
+test "processUniStream: unknown and reserved types are discarded" {
+    // Unassigned, two reserved values (0x1f * N + 0x21) and the largest type.
+    for ([_]u64{ 0x04, 0x21, 0x1f * 1000 + 0x21, varint.MAX_VALUE }) |stream_type| {
+        var conn: DefaultConn = .{};
+        var type_buf: [8]u8 = undefined;
+        const bytes = wideVarint(&type_buf, stream_type, 8);
+        // Any number of them may be opened.
+        for (0..3) |_| {
+            var uni: UniStream = .{};
+            try std.testing.expectEqual(8, try conn.processUniStream(&uni, bytes));
+            try std.testing.expectEqual(.ignored, uni.kind);
+            // Later bytes are data, even ones that look like a stream type.
+            for ([_]u8{ 0x00, 0x01, 0x02 }) |b| {
+                try std.testing.expectEqual(1, try conn.processUniStream(&uni, &.{b}));
+            }
+            try conn.uniStreamClosed(&uni);
+        }
+        _ = try openPeerStream(&conn, 0x00);
+    }
+}
+
+test "processUniStream: QPACK instruction bytes are left to the caller" {
+    for ([_]u8{ 0x02, 0x03 }) |stream_type| {
+        var conn: DefaultConn = .{};
+        var uni: UniStream = .{};
+        try std.testing.expectEqual(1, try conn.processUniStream(&uni, &.{ stream_type, 0x20, 0x00 }));
+        try std.testing.expectEqual(0, try conn.processUniStream(&uni, &.{ 0x20, 0x00 }));
+    }
+}
+
+test "uniStreamClosed: closing a critical stream is an error" {
+    for ([_]u8{ 0x00, 0x02, 0x03 }) |stream_type| {
+        var conn: DefaultConn = .{};
+        var uni = try openPeerStream(&conn, stream_type);
+        try std.testing.expectError(error.ClosedCriticalStream, conn.uniStreamClosed(&uni));
+        try std.testing.expectError(error.ClosedCriticalStream, conn.processUniStream(&uni, ""));
+    }
+}
+
+test "uniStreamClosed: a stream may close before its type is complete" {
+    var type_buf: [8]u8 = undefined;
+    const bytes = wideVarint(&type_buf, 0, 8);
+    var conn: DefaultConn = .{};
+    for (0..bytes.len) |received| {
+        var uni: UniStream = .{};
+        try std.testing.expectEqual(0, try conn.processUniStream(&uni, bytes[0..received]));
+        try conn.uniStreamClosed(&uni);
+    }
+    // None of them took the control stream's place.
+    _ = try openPeerStream(&conn, 0x00);
+}
+
+test "uniStreamAction: codes" {
+    try std.testing.expectEqual(
+        Action{ .close_connection = .stream_creation_error },
+        uniStreamAction(error.StreamCreation),
+    );
+    try std.testing.expectEqual(
+        Action{ .close_connection = .closed_critical_stream },
+        uniStreamAction(error.ClosedCriticalStream),
+    );
+    try std.testing.expectEqual(
+        Action{ .close_connection = .frame_unexpected },
+        uniStreamAction(error.UnexpectedFrame),
+    );
 }
