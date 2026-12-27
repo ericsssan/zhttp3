@@ -7,7 +7,8 @@
 //!
 //! Usage: example-server --cert cert.pem --key key.pem [--host 127.0.0.1] [--port 4433]
 //!
-//! SIGINT or SIGTERM sends GOAWAY, finishes the requests in flight and exits.
+//! SIGINT or SIGTERM sends GOAWAY, waits up to 2 s for the requests in flight
+//! and exits.
 
 const std = @import("std");
 const quic = @import("zquic");
@@ -25,8 +26,12 @@ fn healthz(_: *const server.Request, res: *server.Response) void {
     res.body = "ok\n";
 }
 
+/// A reply to HEAD has no body.
+fn healthzHead(_: *const server.Request, _: *server.Response) void {}
+
 const Routes = server.Router(.{
     .{ "GET", "/healthz", healthz },
+    .{ "HEAD", "/healthz", healthzHead },
     .{ "GET", "/v1/get", server.handlers.kv.kvGet },
     .{ "POST", "/v1/set", server.handlers.kv.kvSet },
 });
@@ -116,8 +121,10 @@ const Session = struct {
         gpa.destroy(s);
     }
 
-    /// Close the connection with an HTTP/3 error code.
+    /// Close the connection with an HTTP/3 error code. Nothing more is processed
+    /// on it, including requests already received.
     fn close(s: *Session, code: H3Error) void {
+        s.closed = true;
         if (code != .no_error) log.warn("closing connection: H3 error 0x{x}", .{@backingInt(code)});
         s.quic.close(@intCast(@backingInt(code)), true, "") catch {};
     }
@@ -147,7 +154,7 @@ const Session = struct {
                     else => {},
                 },
                 .stream_reset => |e| switch (e.stream_id & 3) {
-                    0 => s.onRequestReset(e.stream_id),
+                    0 => s.onRequestReset(gpa, e.stream_id),
                     2 => s.onUniClosed(e.stream_id),
                     else => {},
                 },
@@ -236,15 +243,9 @@ const Session = struct {
         }
     }
 
-    fn onRequestReset(s: *Session, id: u62) void {
-        if (s.findRequest(id)) |r| {
-            // A complete request still gets its response.
-            if (r.state == .responding) return;
-            if (r.state == .receiving) {
-                r.state = .done;
-                s.h3.requestFinished();
-            }
-        }
+    /// The client cancelled the request: drop it, with any response not yet sent.
+    fn onRequestReset(s: *Session, gpa: Allocator, id: u62) void {
+        if (s.findRequest(id)) |r| s.finish(gpa, r);
         // zquic frees the stream only once our side has ended too.
         s.reset(id, .request_cancelled);
     }
@@ -266,7 +267,11 @@ const Session = struct {
                 continue;
             }
             while (r.sent < r.out_len) {
-                const end = @min(r.sent + 1000, r.out_len);
+                // streamSend takes all or nothing, so offer no more than the
+                // client's stream window has left. Offer at least one byte, so
+                // that zquic tells the client when we are blocked.
+                const window = @max(stream.send_max -| stream.send_offset, 1);
+                const end = r.sent + @min(1000, window, r.out_len - r.sent);
                 s.quic.streamSend(r.id, r.out[r.sent..end], end == r.out_len) catch |err| switch (err) {
                     // Blocked for now: try again on a later turn.
                     error.CongestionWindowFull,
@@ -542,7 +547,9 @@ pub fn main(init: std.process.Init) !void {
 
         if (sock.receiveTimeout(io, &datagram, timeout)) |message| {
             const data = message.data;
-            if (destinationCid(data)) |cid| {
+            // Nothing can be sent back to source port 0.
+            const dcid = if (message.from.getPort() == 0) null else destinationCid(data);
+            if (dcid) |cid| {
                 var session = findSession(&sessions, cid);
                 // A client's first datagram is at least 1200 bytes (RFC 9000 §14.1).
                 if (session == null and stop_deadline == null and data.len >= 1200 and

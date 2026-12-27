@@ -17,6 +17,11 @@ cd zhttp3
 zig build test
 ```
 
+Building in this repository fetches
+[zquic](https://github.com/ericsssan/zquic), the QUIC library of the
+[example server](examples/server.zig). Projects that depend on zhttp3 do not
+fetch it.
+
 Fuzz targets are the tests named `fuzz: ...`. `zig build fuzz` runs them on
 their seed inputs, and `--fuzz=<N>` mutates them for about N runs each:
 
@@ -40,7 +45,7 @@ If a target saves an input, report it privately as described in
 Use Zig 0.17.0, the version pinned in CI, to run the same formatting check locally.
 
 ```sh
-zig fmt --check src build.zig build.zig.zon
+zig fmt --check src examples build.zig build.zig.zon
 ```
 
 ## Code Style

@@ -78,7 +78,11 @@ jobs:
       # client, which is not part of the zquic package.
       - name: Read the zquic revision
         id: zquic
-        run: echo "rev=$(sed -n 's|.*ericsssan/zquic#\([0-9a-f]\{40\}\).*|\1|p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+        # An empty ref would check out zquic's default branch.
+        run: |
+          rev=$(sed -n 's|.*ericsssan/zquic#\([0-9a-f]\{40\}\).*|\1|p' build.zig.zon)
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:

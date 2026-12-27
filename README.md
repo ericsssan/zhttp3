@@ -289,7 +289,8 @@ curl --http3-only --cacert cert.pem -d greeting=hello https://localhost:4433/v1/
 curl --http3-only --cacert cert.pem "https://localhost:4433/v1/get?key=greeting"
 ```
 
-SIGINT or SIGTERM sends GOAWAY, finishes the requests in flight and exits.
+SIGINT or SIGTERM sends GOAWAY, waits up to 2 s for the requests in flight and
+exits.
 
 ---
 
