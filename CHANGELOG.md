@@ -4,6 +4,13 @@
 
 ### Added
 
+- HTTP/3 control stream openings send GREASE by default. They include one
+  reserved setting in SETTINGS and one empty reserved frame after SETTINGS
+  (RFC 9114 §7.2.4.1 and §7.2.8). The opening grows by at most six bytes
+  on targets that use OS-backed randomness. Other targets, including
+  freestanding targets, use `0x21` for both and add four bytes. Set
+  `Config.grease` to `false` with `http3.Connection(.{ .grease = false })`
+  to disable both. (#19)
 - `examples/server.zig`, an HTTP/3 server on zquic using `http3.Connection`,
   the router and the key/value handler. `zig build example-server` builds it
   and `zig build run-example-server` runs it. zquic is a lazy dependency that
