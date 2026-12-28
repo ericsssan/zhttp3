@@ -145,6 +145,15 @@
     path or field, and `processRequest` leaves that push out.
   - `Error` gains both members, so exhaustive switches on it need new arms.
 
+### Fixed
+
+- QPACK encoder stream: the table capacity applies to the decoded length of a
+  Huffman-coded name or value, not the coded length, so an entry that fits
+  (RFC 9204 §3.2.1) is accepted however long its coded form is. A caller of
+  `qpack.encoder_stream.processBytes` needs a buffer of
+  `8 * table.max_capacity + 32` bytes to hold any instruction that is accepted.
+  (#62)
+
 ### Security
 
 - Enforce `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2): a decoded
@@ -154,8 +163,9 @@
   the peer's setting fails with `error.PeerFieldSectionTooLarge` instead of
   being sent. `requestErrorCode` maps a response failure to H3_INTERNAL_ERROR.
   `fieldSectionSize` computes name + value + 32 per field. (#5)
-- QPACK encoder stream: a name or value string whose declared length exceeds
-  the dynamic table capacity is rejected from its length prefix with
+- QPACK encoder stream: a name or value string whose declared length can only
+  decode to more than the dynamic table capacity is rejected from its length
+  prefix with
   `error.StringTooLarge` (RFC 9204 §3.2.2), instead of waiting for the bytes
   to be buffered. `encoderStreamAction` maps it to
   QPACK_ENCODER_STREAM_ERROR. (#5)

@@ -41,19 +41,32 @@ pub const Error = error{
     /// The table has no free slot for an entry that fits its capacity. This is
     /// a local limit, not a peer error: see `DynamicTable.Error.OutOfSlots`.
     OutOfSlots,
-    /// A name or value string declares a length larger than the dynamic
-    /// table capacity, so the entry could never fit. Rejected from the length
-    /// prefix, before the string is buffered (RFC 9204 §3.2.2;
-    /// QPACK_ENCODER_STREAM_ERROR; see `connection.encoderStreamAction`).
+    /// A name or value string declares a length that can only decode to more
+    /// bytes than the dynamic table capacity, so the entry could never fit.
+    /// Rejected from the length prefix, before the string is buffered
+    /// (RFC 9204 §3.2.2; QPACK_ENCODER_STREAM_ERROR; see
+    /// `connection.encoderStreamAction`).
     StringTooLarge,
 };
 
-/// Reject a string literal at `src` (8-bit-prefix form, H bit + 7-bit length)
-/// whose declared length exceeds `capacity`. Needs only the length prefix.
-fn checkStringLen(src: []const u8, capacity: usize) Error!void {
+/// Reject a string of `len` bytes on the wire that cannot decode to `capacity`
+/// bytes or fewer. An entry's size counts its strings without Huffman coding
+/// (RFC 9204 §3.2.1), which can be shorter than the coded form.
+fn checkStringLen(len: u64, huffman_coded: bool, capacity: usize) Error!void {
+    // A Huffman code is at most 30 bits and the padding at most 7 (RFC 7541
+    // §5.2, Appendix B), so `len` bytes decode to at least (8 * len - 7) / 30
+    // bytes, rounded up.
+    const min_decoded: u128 = if (huffman_coded) (@as(u128, len) * 8 + 22) / 30 else len;
+    if (min_decoded > capacity) return error.StringTooLarge;
+}
+
+/// Decode the value string at `src` (8-bit-prefix form, H bit + 7-bit length),
+/// checking its declared length before waiting for its bytes.
+fn decodeValue(src: []const u8, scratch: []u8, capacity: usize) Error!string.DecodeResult {
     if (src.len == 0) return error.Incomplete;
     const hdr = try int.decode(src, 7);
-    if (hdr.value > capacity) return error.StringTooLarge;
+    try checkStringLen(hdr.value, (src[0] & 0x80) != 0, capacity);
+    return string.decode(src, scratch);
 }
 
 /// Process one encoder stream instruction from `buf`.
@@ -89,7 +102,8 @@ pub fn processInstruction(
 ///
 /// Returns the number of bytes consumed. Drop those, and pass the rest again
 /// with the bytes that follow them. A buffer of
-/// 2 * table.max_capacity + 32 bytes holds any instruction that is accepted.
+/// 8 * table.max_capacity + 32 bytes holds any instruction that is accepted:
+/// a Huffman-coded string can be up to 3.75 times its decoded length.
 ///
 /// Any error is a connection error; close as `connection.encoderStreamAction`
 /// says. Instructions before the failing one have been applied, so the table
@@ -156,8 +170,7 @@ fn insertWithNameRef(buf: []const u8, table: *DynamicTable, scratch: []u8) Error
     };
 
     if (pos >= buf.len) return error.Incomplete;
-    try checkStringLen(buf[pos..], table.capacity);
-    const val = try string.decode(buf[pos..], scratch[name_copy_len..]);
+    const val = try decodeValue(buf[pos..], scratch[name_copy_len..], table.capacity);
     pos += val.consumed;
 
     try insert(table, name, val.value);
@@ -171,7 +184,7 @@ fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) E
     const h_bit = (buf[0] >> 5) & 1;
     const name_len_r = try int.decode(buf, 5);
     var pos = name_len_r.consumed;
-    if (name_len_r.value > table.capacity) return error.StringTooLarge;
+    try checkStringLen(name_len_r.value, h_bit == 1, table.capacity);
 
     // Compare against the remaining input before adding or casting:
     // name_len_r.value is attacker-controlled and may be up to 2^64-1.
@@ -189,8 +202,7 @@ fn insertWithLiteralName(buf: []const u8, table: *DynamicTable, scratch: []u8) E
     } else name_raw;
 
     if (pos >= buf.len) return error.Incomplete;
-    try checkStringLen(buf[pos..], table.capacity);
-    const val = try string.decode(buf[pos..], scratch[str_pos..]);
+    const val = try decodeValue(buf[pos..], scratch[str_pos..], table.capacity);
     pos += val.consumed;
 
     try insert(table, name, val.value);
@@ -499,6 +511,119 @@ test "processInstruction: literal name longer than capacity is rejected (#5)" {
     // Huge value length after a short literal name.
     const huge = [_]u8{ 0x41, 'x', 0x7f, 0xff, 0xff, 0xff, 0xff, 0x0f };
     try std.testing.expectError(error.StringTooLarge, processInstruction(&huge, &t, &scratch));
+}
+
+// ---- Huffman strings vs. capacity (#62) ------------------------------------
+
+/// Write `len` copies of '\n', whose 30-bit code is among the longest, as a
+/// Huffman string with a `prefix`-bit length. `flags` holds the other bits of
+/// the first byte, including H.
+fn writeLongCoded(dst: []u8, prefix: u4, flags: u8, len: usize) !usize {
+    var plain: [256]u8 = undefined;
+    @memset(plain[0..len], '\n');
+    const coded_len = huffman.encodedLen(plain[0..len]);
+    const n = try int.encode(dst, prefix, coded_len);
+    dst[0] |= flags;
+    return n + try huffman.encode(plain[0..len], dst[n..]);
+}
+
+test "processInstruction: Huffman strings count by their decoded length (#62)" {
+    var data: [128]u8 = undefined;
+    var slots: [4]DynamicTable.Slot = undefined;
+    var scratch: [128]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    const long: [97]u8 = @splat('\n');
+
+    // Name and value lengths that exactly fill 128 bytes, then one byte more.
+    // A null name length means the static name ":path" (5 bytes).
+    const Case = struct { name: ?usize, value: usize };
+    for ([_]Case{
+        .{ .name = null, .value = 91 },
+        .{ .name = 96, .value = 0 },
+        .{ .name = 0, .value = 96 },
+        .{ .name = 48, .value = 48 },
+    }) |case| {
+        for ([_]usize{ 0, 1 }) |extra| {
+            var t = DynamicTable.init(&data, &slots, 128);
+            try t.setCapacity(128);
+
+            var len: usize = 0;
+            if (case.name) |name_len| {
+                len += try writeLongCoded(&buf, 5, 0x60, name_len);
+            } else {
+                buf[0] = 0xc1;
+                len += 1;
+            }
+            const value_len = case.value + extra;
+            len += try writeLongCoded(buf[len..], 7, 0x80, value_len);
+            // The coded form is well over the capacity.
+            try std.testing.expect(len > 2 * t.capacity);
+
+            if (extra == 0) {
+                for (0..len) |end| {
+                    try std.testing.expectError(error.Incomplete, processInstruction(buf[0..end], &t, &scratch));
+                }
+                try std.testing.expectEqual(len, try processInstruction(buf[0..len], &t, &scratch));
+                const name = if (case.name) |name_len| long[0..name_len] else ":path";
+                try expectEntry(&t, 0, name, long[0..value_len]);
+                try std.testing.expectEqual(@as(usize, 128), t.current_size);
+            } else {
+                try std.testing.expectError(error.EntryTooLarge, processInstruction(buf[0..len], &t, &scratch));
+                try std.testing.expectEqual(@as(u64, 0), t.insert_count);
+            }
+        }
+    }
+}
+
+test "processInstruction: Huffman length limit follows the longest code (#62)" {
+    var data: [128]u8 = undefined;
+    var slots: [4]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 128);
+    try t.setCapacity(128);
+    var scratch: [128]u8 = undefined;
+    var buf: [16]u8 = undefined;
+
+    // 128 decoded bytes take at most (128 * 30 + 7) / 8 = 480 coded bytes.
+    // 481 bytes decode to at least 129.
+    for ([_]usize{ 480, 481 }) |coded_len| {
+        const expected: Error = if (coded_len == 480) error.Incomplete else error.StringTooLarge;
+
+        // Value, after the static name ":path".
+        buf[0] = 0xc1;
+        const v = 1 + try int.encode(buf[1..], 7, coded_len);
+        buf[1] |= 0x80;
+        try std.testing.expectError(expected, processInstruction(buf[0..v], &t, &scratch));
+
+        // Literal name.
+        const n = try int.encode(&buf, 5, coded_len);
+        buf[0] |= 0x60;
+        try std.testing.expectError(expected, processInstruction(buf[0..n], &t, &scratch));
+    }
+
+    // A length of 2^64-1 is refused too.
+    const n = try int.encode(&buf, 5, std.math.maxInt(u64));
+    buf[0] |= 0x60;
+    try std.testing.expectError(error.StringTooLarge, processInstruction(buf[0..n], &t, &scratch));
+}
+
+test "processInstruction: Huffman string that decodes past the capacity (#62)" {
+    var data: [64]u8 = undefined;
+    var slots: [2]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 64);
+    try t.setCapacity(64);
+
+    // 80 bytes of 'a' code to 50, so the length prefix is within the capacity.
+    const plain: [80]u8 = @splat('a');
+    var buf: [64]u8 = undefined;
+    buf[0] = 0xc1;
+    const len = 1 + try string.encode(&plain, buf[1..]);
+
+    // A scratch buffer of the capacity cannot hold the value; a larger one
+    // can, and the table then refuses the entry.
+    var scratch: [128]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, processInstruction(buf[0..len], &t, scratch[0..64]));
+    try std.testing.expectError(error.EntryTooLarge, processInstruction(buf[0..len], &t, &scratch));
+    try std.testing.expectEqual(@as(u64, 0), t.insert_count);
 }
 
 // ---- RFC 9204 Appendix B encoder stream ------------------------------------
