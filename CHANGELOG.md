@@ -144,6 +144,23 @@
   - `buildPushPromise` returns `InvalidPushPromise` for a malformed method,
     path or field, and `processRequest` leaves that push out.
   - `Error` gains both members, so exhaustive switches on it need new arms.
+- **Breaking:** `qpack.encoder_stream.processBytes` needs a buffer of
+  `4 * table.max_capacity + 32` bytes, where it was
+  `2 * table.max_capacity + 32`. With a smaller buffer than an instruction
+  needs, it returns 0 with the buffer full and no error; close the connection
+  then. (#62)
+- `qpack.encoder_stream` checks a name against the table capacity less the 32
+  bytes of an entry, and a value against what the name leaves of that (a
+  Huffman-coded literal name counts at the shortest length it can decode to).
+  Some entries that were refused with `EntryTooLarge` are now refused with
+  `StringTooLarge`. (#62)
+
+### Fixed
+
+- QPACK encoder stream: the table capacity applies to the decoded length of a
+  Huffman-coded name or value, not the coded length, so an entry that fits
+  (RFC 9204 §3.2.1) is accepted however long its coded form is. See the buffer
+  size under Changed. (#62)
 
 ### Security
 
@@ -154,10 +171,10 @@
   the peer's setting fails with `error.PeerFieldSectionTooLarge` instead of
   being sent. `requestErrorCode` maps a response failure to H3_INTERNAL_ERROR.
   `fieldSectionSize` computes name + value + 32 per field. (#5)
-- QPACK encoder stream: a name or value string whose declared length exceeds
-  the dynamic table capacity is rejected from its length prefix with
-  `error.StringTooLarge` (RFC 9204 §3.2.2), instead of waiting for the bytes
-  to be buffered. `encoderStreamAction` maps it to
+- QPACK encoder stream: a name or value string whose declared length can only
+  decode to more than the dynamic table capacity leaves for it is rejected from
+  its length prefix with `error.StringTooLarge` (RFC 9204 §3.2.2), instead of
+  waiting for the bytes to be buffered. `encoderStreamAction` maps it to
   QPACK_ENCODER_STREAM_ERROR. (#5)
 - Control-stream and request-stream frame length limits were added in #33
   and #35; README now documents every limit. (#5)
