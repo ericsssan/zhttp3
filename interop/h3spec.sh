@@ -32,6 +32,7 @@ report() {
     { echo; echo "**$1**"; echo; sed 's/^/- /' "$2"; } >>"$summary"
 }
 
+esc=$(printf '\033')
 status=0
 run() {
     group=$1 known=$here/$2 title=$3
@@ -49,7 +50,9 @@ run() {
     done
 
     # h3spec exits non-zero when any case fails.
-    "$h3spec" 127.0.0.1 "$port" --no-validate --match "$group" >out 2>&1 || true
+    "$h3spec" 127.0.0.1 "$port" --no-validate --match "$group" >raw 2>&1 || true
+    # h3spec colors its output under GitHub Actions.
+    sed "s/$esc\[[0-9;]*m//g" raw >out
 
     echo "== $title"
     grep -E '\[(✔|✘|‐)\]$' out || true
@@ -63,7 +66,8 @@ run() {
 
     count=$(echo "$totals" | sed -n 's/.*, \([0-9]*\) failure.*/\1/p')
     if [ -z "$count" ] || [ "$count" -ne "$(wc -l <failed)" ] || [ ! -s passed ]; then
-        echo "h3spec did not complete"
+        echo "h3spec did not complete; its output starts:"
+        head -n 20 out
         status=1
     fi
     if ! kill -0 "$pid" 2>/dev/null; then
