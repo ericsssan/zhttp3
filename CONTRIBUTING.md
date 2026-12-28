@@ -43,14 +43,16 @@ If a target saves an input, report it privately as described in
 [SECURITY.md](SECURITY.md). Do not attach it to a public issue.
 
 CI also runs the example server against
-[h3spec](https://github.com/kazu-yamamoto/h3spec) and against curl over
-HTTP/3. To do the same locally, build the server and pass each script the
-tool to test with:
+[h3spec](https://github.com/kazu-yamamoto/h3spec) and against curl and quic-go
+over HTTP/3. To do the same locally, build the server and the quic-go client,
+then pass each script the tool to test with:
 
 ```sh
 zig build example-server
+(cd interop/quic-go && go build -mod=readonly -o ../../zig-out/bin/quic-go-client .)
 interop/h3spec.sh zig-out/bin/example-server /path/to/h3spec
 interop/curl.sh zig-out/bin/example-server /path/to/curl
+interop/quic-go.sh zig-out/bin/example-server zig-out/bin/quic-go-client
 ```
 
 [The workflow](.github/workflows/interop.yml) names the versions it uses.
