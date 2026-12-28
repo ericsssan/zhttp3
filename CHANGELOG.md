@@ -29,6 +29,19 @@
 
 ### Changed (breaking)
 
+- `qpack.DynamicTable.init` starts with capacity 0 instead of `max_capacity`
+  (RFC 9204 §3.2.3). This is not a compile error: an `insert` before the
+  capacity is raised returns `TableFull` at run time. A table filled by the
+  peer's encoder stream gets its capacity from Set Dynamic Table Capacity. An
+  encoder must call `setCapacity` and also send that instruction on its encoder
+  stream before its first insert there, or a zhttp3 decoder rejects the insert
+  and `encoderStreamAction` gives QPACK_ENCODER_STREAM_ERROR. (#63) The library
+  has no writer for the instruction; with `cap` the new capacity:
+
+  ```zig
+  const len = try qpack.int.encode(&buf, 5, cap);
+  buf[0] |= 0x20; // send buf[0..len]
+  ```
 - `qpack.encoder_stream.Error.TableError` is replaced by `InvalidCapacity`,
   `EntryTooLarge` and `OutOfSlots`, and `DynamicTable.insert` returns
   `OutOfSlots` rather than `TableFull` when no slot is free.

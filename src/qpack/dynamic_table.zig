@@ -40,6 +40,18 @@ pub const Error = error{
 ///   var data:  [4096]u8              = undefined;
 ///   var slots: [128]DynamicTable.Slot = undefined;
 ///   var table = DynamicTable.init(&data, &slots, 4096);
+///   try table.setCapacity(4096);
+///
+/// The capacity starts at zero (RFC 9204 §3.2.3), so nothing can be inserted
+/// until it is raised. A decoder's table is raised by the peer's Set Dynamic
+/// Table Capacity instruction (`encoder_stream.processInstruction`). An encoder
+/// calls `setCapacity` and also sends that instruction on its encoder stream
+/// before its first insert there; otherwise a zhttp3 decoder rejects the insert,
+/// and `connection.encoderStreamAction` gives QPACK_ENCODER_STREAM_ERROR. There
+/// is no writer for the instruction; with `cap` the new capacity:
+///
+///   const len = try qpack.int.encode(&buf, 5, cap);
+///   buf[0] |= 0x20; // send buf[0..len]
 ///
 /// Slices returned by get() are valid until the referenced entry is evicted.
 pub const DynamicTable = struct {
@@ -64,11 +76,12 @@ pub const DynamicTable = struct {
         value_len: usize,
     };
 
+    /// An empty table with capacity zero that can be raised to `max_capacity`.
     pub fn init(data: []u8, slots: []Slot, max_capacity: usize) DynamicTable {
         return .{
             .data = data,
             .slots = slots,
-            .capacity = max_capacity,
+            .capacity = 0,
             .max_capacity = max_capacity,
         };
     }
@@ -210,10 +223,27 @@ pub const DynamicTable = struct {
 // Tests
 // ----------------------------------------------------------------------------
 
+test "capacity starts at zero and nothing fits until it is raised" {
+    var data: [64]u8 = undefined;
+    var slots: [2]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 64);
+
+    try std.testing.expectEqual(@as(usize, 0), t.capacity);
+    try std.testing.expectEqual(@as(usize, 64), t.max_capacity);
+    // Even an empty name and value take 32 bytes.
+    try std.testing.expectError(error.TableFull, t.insert("", ""));
+    try std.testing.expectEqual(@as(u64, 0), t.insert_count);
+
+    try t.setCapacity(64);
+    try t.insert("a", "1");
+    try std.testing.expectEqualStrings("a", t.get(0).?.name);
+}
+
 test "insert and get" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
 
     try t.insert("content-type", "text/plain");
     try std.testing.expectEqual(@as(u64, 1), t.insert_count);
@@ -229,6 +259,7 @@ test "absolute indexing survives eviction" {
     var data: [64]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 64);
+    try t.setCapacity(64);
 
     try t.insert("a", "1"); // absolute 0
     try t.insert("b", "2"); // absolute 1, evicts absolute 0
@@ -243,6 +274,7 @@ test "findExact returns newest match" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
 
     try t.insert("x-foo", "bar"); // absolute 0
     try t.insert("x-foo", "bar"); // absolute 1 (duplicate)
@@ -260,6 +292,7 @@ test "setCapacity evicts as needed" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
 
     try t.insert("a", "1"); // 34 bytes
     try t.insert("b", "2"); // 34 bytes — total 68
@@ -274,6 +307,7 @@ test "entry too large returns TableFull" {
     var data: [64]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 64);
+    try t.setCapacity(64);
 
     // 35-byte name alone makes entry_size > 64 - ... well: 35+0+32 = 67 > 64
     const big_name: [33]u8 = @splat('a'); // 33 + 0 + 32 = 65 > 64
@@ -284,6 +318,7 @@ test "a full slot ring still accepts an insert that evicts" {
     var data: [68]u8 = undefined;
     var slots: [2]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 68);
+    try t.setCapacity(68);
 
     try t.insert("a", "1");
     try t.insert("b", "2"); // both slots used, 68 of 68 bytes
@@ -297,6 +332,7 @@ test "no free slot returns OutOfSlots and leaves the table unchanged" {
     var data: [512]u8 = undefined;
     var slots: [1]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
 
     try t.insert("a", "1");
     try std.testing.expectError(error.OutOfSlots, t.insert("b", "2"));
@@ -308,6 +344,7 @@ test "multiple inserts and evictions preserve data integrity" {
     var data: [256]u8 = undefined;
     var slots: [32]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 256);
+    try t.setCapacity(256);
 
     // Fill and evict in a loop, verify newest entry is always accessible.
     var i: u8 = 0;

@@ -252,6 +252,7 @@ test "encode: dynamic table exact match produces RIC > 0" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
     try dyn.insert("x-custom", "value1");
 
     var buf: [128]u8 = undefined;
@@ -272,6 +273,7 @@ test "encode: dynamic table name reference" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
     try dyn.insert("x-custom", "value1");
 
     // Encode with same name but different value → name-ref to dynamic, literal value.
@@ -332,6 +334,7 @@ test "encode: more than 64 fields with the dynamic table round-trips (#31)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
     try dyn.insert("x-a", "1");
     try dyn.insert("x-b", "2");
 

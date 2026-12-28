@@ -48,6 +48,7 @@ pub fn parseAll(input: []const u8) void {
     var dyn_data: [256]u8 = undefined;
     var dyn_slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&dyn_data, &dyn_slots, 256);
+    dyn.setCapacity(256) catch unreachable;
     var names: [20][4]u8 = undefined;
     for (0..20) |i| {
         if (i == 0 or i == 4) checkHeaderBlock(input, &dyn, &fields, &strings);
@@ -63,6 +64,8 @@ pub fn parseAll(input: []const u8) void {
     var enc_data: [256]u8 = undefined;
     var enc_slots: [16]DynamicTable.Slot = undefined;
     var table = DynamicTable.init(&enc_data, &enc_slots, 256);
+    // Raised here so that inputs without Set Dynamic Table Capacity can insert.
+    table.setCapacity(256) catch unreachable;
     var scratch: [256]u8 = undefined;
     var pos: usize = 0;
     while (pos < input.len) {
@@ -298,6 +301,7 @@ fn checkFieldRoundTrip(input: []const u8) !void {
     var data: [256]u8 = undefined;
     var slots: [8]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 256);
+    dyn.setCapacity(256) catch unreachable;
     for (fields[0..count], insert[0..count]) |f, wanted| {
         // A full table is fine: the field is then encoded without it.
         if (wanted) dyn.insert(f.name, f.value) catch {};

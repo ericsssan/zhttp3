@@ -167,6 +167,11 @@ instruction and returns the bytes consumed. `processInstruction` applies one,
 and returns `Incomplete` until it has fully arrived, for which
 `encoderStreamAction` returns null.
 
+The table's capacity starts at zero (RFC 9204 §3.2.3), so no insert succeeds
+before the peer's Set Dynamic Table Capacity. An insert with a literal or static
+name is larger than the capacity; a Duplicate or a dynamic name reference has no
+entry to refer to (`InvalidIndex`). Both close with QPACK_ENCODER_STREAM_ERROR.
+
 | Encoder-stream condition | Zig error | Wire code |
 |---|---|---|
 | Capacity above the advertised maximum (RFC 9204 §4.3.1) | `InvalidCapacity` | QPACK_ENCODER_STREAM_ERROR |

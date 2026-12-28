@@ -309,6 +309,7 @@ test "decode: blocked stream" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
     for (0..3) |i| {
         var n: [4]u8 = undefined;
         const name = std.fmt.bufPrint(&n, "h{d}", .{i}) catch unreachable;
@@ -393,6 +394,7 @@ test "encode/decode round-trip: dynamic table entries" {
     var data: [4096]u8 = undefined;
     var slots: [128]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 4096);
+    try dyn.setCapacity(4096);
 
     try dyn.insert("x-request-id", "abc-123");
     try dyn.insert("x-trace-id", "xyz-789");
@@ -447,6 +449,7 @@ test "decode: relative dynamic index 2^64-1 returns InvalidInput (#2)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
 
     var buf: [16]u8 = undefined;
     buf[0] = 0x00; // RIC = 0
@@ -468,6 +471,7 @@ test "decode: Delta Base 2^64-1 returns InvalidInput (#2)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
     try dyn.insert("a", "b");
 
     var buf: [16]u8 = undefined;
@@ -489,6 +493,7 @@ const TestTable = struct {
 
     fn init(self: *TestTable) *DynamicTable {
         self.table = DynamicTable.init(&self.data, &self.slots, 220);
+        self.table.setCapacity(220) catch unreachable;
         return &self.table;
     }
 };

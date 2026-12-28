@@ -247,6 +247,7 @@ test "processInstruction: insert with static name reference" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     // §4.3.1  T=1, name index=1 (:path), value "/"
@@ -265,6 +266,7 @@ test "processInstruction: insert with literal name" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     // §4.3.2  H=0, name="x-foo" (5 bytes), value="bar" (3 bytes)
@@ -295,6 +297,7 @@ test "processInstruction: insert with dynamic name reference" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     // First insert "my-header: first" manually
@@ -313,12 +316,33 @@ test "processInstruction: insert with dynamic name reference" {
     try std.testing.expectEqualStrings("second", e.value);
 }
 
+test "processInstruction: inserts need Set Dynamic Table Capacity first" {
+    var data: [220]u8 = undefined;
+    var slots: [6]DynamicTable.Slot = undefined;
+    var t = DynamicTable.init(&data, &slots, 220);
+    var scratch: [220]u8 = undefined;
+
+    // Static name ref and literal name, with empty strings and with "/".
+    for ([_][]const u8{ "\xc0\x00", "\x40\x00" }) |bytes| {
+        try std.testing.expectError(error.EntryTooLarge, processInstruction(bytes, &t, &scratch));
+    }
+    for ([_][]const u8{ "\xc1\x01/", "\x41a\x00" }) |bytes| {
+        try std.testing.expectError(error.StringTooLarge, processInstruction(bytes, &t, &scratch));
+    }
+    try std.testing.expectEqual(@as(u64, 0), t.insert_count);
+
+    // Capacity 220, then the same kind of insert.
+    try std.testing.expectEqual(@as(usize, 6), try processBytes("\x3f\xbd\x01\xc1\x01/", &t, &scratch));
+    try expectEntry(&t, 0, ":path", "/");
+}
+
 // ---- Regression tests: attacker-controlled integers (#2) ------------------
 
 test "processInstruction: static name index beyond u7 returns InvalidIndex (#2)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     // Insert With Name Reference, T=1, static index 63 + 127 = 190.
@@ -332,6 +356,7 @@ test "processInstruction: static name index in 99..127 returns InvalidIndex (#2)
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     // T=1, static index 63 + 36 = 99 (one past the last static entry).
@@ -345,6 +370,7 @@ test "processInstruction: static name index 2^64-1 returns InvalidIndex (#2)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     var buf: [16]u8 = undefined;
@@ -358,6 +384,7 @@ test "processInstruction: literal name length 2^64-1 returns StringTooLarge (#2,
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     // Insert With Literal Name, H=0, name length 2^64-1: pos + name_raw_len overflowed.
@@ -371,6 +398,7 @@ test "processInstruction: capacity 2^64-1 returns InvalidCapacity (#2)" {
     var data: [512]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 512);
+    try t.setCapacity(512);
     var scratch: [512]u8 = undefined;
 
     // Set Dynamic Table Capacity with a value that does not fit in usize on
@@ -387,6 +415,7 @@ test "processInstruction: dynamic name ref to an entry that is evicted by the in
     var data: [100]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 100);
+    try t.setCapacity(100);
     var scratch: [100]u8 = undefined;
 
     try t.insert("aaaa", "");
@@ -406,6 +435,7 @@ test "processInstruction: dynamic name ref to an entry that moves during evictio
     var data: [100]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 100);
+    try t.setCapacity(100);
     var scratch: [100]u8 = undefined;
 
     try t.insert("aaaa", "");
@@ -426,6 +456,7 @@ test "processInstruction: dynamic name ref with Huffman value and eviction (#3)"
     var data: [128]u8 = undefined;
     var slots: [16]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 128);
+    try t.setCapacity(128);
     var scratch: [128]u8 = undefined;
 
     try t.insert("x-first-header", "v1");
@@ -448,6 +479,7 @@ test "processInstruction: value length at capacity is buffered, one over is reje
     var data: [128]u8 = undefined;
     var slots: [4]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 128);
+    try t.setCapacity(128);
     var scratch: [128]u8 = undefined;
     // Static name ref :path (index 1), value length 128 = 127 + 1 (0x7f 0x01), no bytes yet.
     try std.testing.expectError(error.Incomplete, processInstruction(&[_]u8{ 0xc1, 0x7f, 0x01 }, &t, &scratch));
@@ -459,6 +491,7 @@ test "processInstruction: literal name longer than capacity is rejected (#5)" {
     var data: [64]u8 = undefined;
     var slots: [4]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 64);
+    try t.setCapacity(64);
     var scratch: [64]u8 = undefined;
     // 01 H=0 [5-bit len]: 64 = 31 + 33 → 0x5f 0x21; 65 → 0x5f 0x22.
     try std.testing.expectError(error.Incomplete, processInstruction(&[_]u8{ 0x5f, 0x21 }, &t, &scratch));
@@ -538,6 +571,7 @@ test "processBytes: an error after complete instructions" {
     var data: [220]u8 = undefined;
     var slots: [6]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 220);
+    try t.setCapacity(220);
     var scratch: [220]u8 = undefined;
 
     try std.testing.expectError(error.InvalidIndex, processBytes("\xc1\x01/\x01", &t, &scratch));
@@ -550,6 +584,7 @@ test "processInstruction: Duplicate of an entry that the copy evicts" {
     var data: [76]u8 = undefined;
     var slots: [2]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 76);
+    try t.setCapacity(76);
     var scratch: [76]u8 = undefined;
 
     try t.insert("aaaa", "11"); // 38 bytes
@@ -566,6 +601,7 @@ test "processInstruction: Duplicate of an entry that moves during eviction" {
     var data: [76]u8 = undefined;
     var slots: [2]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 76);
+    try t.setCapacity(76);
     var scratch: [76]u8 = undefined;
 
     try t.insert("aaaa", "11");
@@ -581,6 +617,7 @@ test "processInstruction: Duplicate of the only entry that fits" {
     var data: [38]u8 = undefined;
     var slots: [1]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 38);
+    try t.setCapacity(38);
     var scratch: [38]u8 = undefined;
 
     try t.insert("aaaa", "11");
@@ -594,6 +631,7 @@ test "processInstruction: Duplicate with a multi-byte index" {
     var data: [2048]u8 = undefined;
     var slots: [64]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 2048);
+    try t.setCapacity(2048);
     var scratch: [2048]u8 = undefined;
 
     try t.insert("first", "1");
@@ -608,6 +646,7 @@ test "processInstruction: references to missing entries return InvalidIndex" {
     var data: [68]u8 = undefined;
     var slots: [4]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 68);
+    try t.setCapacity(68);
     var scratch: [68]u8 = undefined;
 
     // Empty table.
@@ -636,6 +675,7 @@ test "processInstruction: entry larger than the capacity returns EntryTooLarge" 
     var data: [64]u8 = undefined;
     var slots: [2]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 64);
+    try t.setCapacity(64);
     var scratch: [64]u8 = undefined;
 
     // Name and value each within 64 bytes, 33 bytes together.
@@ -653,6 +693,7 @@ test "processInstruction: no free slot returns OutOfSlots" {
     var data: [220]u8 = undefined;
     var slots: [1]DynamicTable.Slot = undefined;
     var t = DynamicTable.init(&data, &slots, 220);
+    try t.setCapacity(220);
     var scratch: [220]u8 = undefined;
 
     _ = try processInstruction("\xc1\x01/", &t, &scratch);
