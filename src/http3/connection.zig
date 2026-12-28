@@ -818,7 +818,8 @@ pub fn Connection(comptime cfg: Config) type {
                     if (self.peer_settings_received) return error.DuplicateSettings;
                     if (hdr.payload_len > max_settings_payload_len) return error.SettingsTooLarge;
                 },
-                // Exactly one varint: 1 to 8 bytes — §7.1, §7.2.3, §7.2.6, §7.2.7.
+                // Exactly one varint: 1 to 8 bytes — §7.2.3, §7.2.6, §7.2.7.
+                // Any other length violates the frame layout (§7.1).
                 frame.FrameType.goaway,
                 frame.FrameType.max_push_id,
                 frame.FrameType.cancel_push,
@@ -4105,6 +4106,34 @@ test "processUniStream: handles control frames split at any boundary" {
             try std.testing.expectEqual(@as(?u64, 9), conn.max_push_id);
         }
     }
+}
+
+test "processUniStream: impossible GOAWAY length closes with H3_FRAME_ERROR" {
+    var conn: DefaultConn = .{};
+    var uni = try openPeerStream(&conn, 0x00);
+    var wire: ControlWire = .{};
+    try wire.settings(.{});
+    const settings_len = wire.len;
+    wire.len += try frame.writeHeader(wire.buf[wire.len..], frame.FrameType.goaway, max_single_varint_payload_len + 1);
+
+    // The caller retains the partial header until its length arrives.
+    try std.testing.expectEqual(settings_len, try conn.processUniStream(&uni, wire.bytes()[0 .. wire.len - 1]));
+    try std.testing.expect(conn.peer_settings_received);
+    try std.testing.expectError(error.InvalidFrame, conn.processUniStream(&uni, wire.bytes()[settings_len..]));
+    try std.testing.expectEqual(Action{ .close_connection = .frame_error }, uniStreamAction(error.InvalidFrame));
+    try std.testing.expectEqual(null, conn.peer_goaway_id);
+    try std.testing.expectError(error.InvalidFrame, conn.uniStreamClosed(&uni));
+}
+
+test "processUniStream: SETTINGS above the local limit closes with H3_EXCESSIVE_LOAD" {
+    var conn: DefaultConn = .{};
+    var uni = try openPeerStream(&conn, 0x00);
+    var header: [16]u8 = undefined;
+    const len = try frame.writeHeader(&header, frame.FrameType.settings, max_settings_payload_len + 1);
+
+    try std.testing.expectError(error.SettingsTooLarge, conn.processUniStream(&uni, header[0..len]));
+    try std.testing.expectEqual(Action{ .close_connection = .excessive_load }, uniStreamAction(error.SettingsTooLarge));
+    try std.testing.expect(!conn.peer_settings_received);
 }
 
 test "processUniStream: control stream errors are reported and sticky" {
