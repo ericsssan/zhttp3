@@ -105,15 +105,26 @@ and apply no more frames.
 | CANCEL_PUSH for a push ID not yet allocated (§7.2.3) | `InvalidId` | H3_ID_ERROR |
 | SETTINGS longer than `max_settings_payload_len` (16 KiB) | `SettingsTooLarge` | H3_EXCESSIVE_LOAD |
 
-Every frame header is checked before its payload is awaited. Frame types that
-are never allowed, and known frames with an impossible or oversized length,
-are rejected from the header alone, so the caller holds at most 16 KiB of an
-unfinished control frame. Unknown frame types (including GREASE) are skipped
-as their bytes arrive: `processControlBytes` counts them as consumed, and
-`control_skip_remaining` tracks the rest of the payload across calls. Unknown
-setting identifiers are ignored. The checks assume the peer is a
-client; direction checks for a client-side connection (for example, rejecting
-MAX_PUSH_ID from a server) come with client mode.
+Every frame header is checked before its payload is awaited. Disallowed frame
+types and known frames with an impossible or oversized length are rejected
+from the header alone. The caller needs room for 16 KiB + 16 bytes to present
+the largest supported control frame in one slice. SETTINGS and request
+PRIORITY_UPDATE can each carry 16 KiB, and the type and length varints can
+each use eight bytes. `processUniStream` consumes the stream type as soon as
+its varint is complete, even if the first frame is still incomplete. Unknown
+frame payloads (including GREASE) are skipped as their bytes arrive.
+`processControlBytes` counts them as consumed, and `control_skip_remaining`
+tracks the rest across calls. Unknown setting identifiers are ignored. The
+checks assume the peer is a client; direction checks for a client-side
+connection (for example, rejecting MAX_PUSH_ID from a server) come with
+client mode.
+
+`Connection.processUniStream` checks the stream type and permits only one of
+each critical stream. It records the kind in the caller's `UniStream` and
+leaves QPACK instruction bytes unvalidated. `Connection` uses static-only
+QPACK, so callers must advertise zero for both `qpack_max_table_capacity`
+and `qpack_blocked_streams`. Pass the bytes arriving with FIN before calling
+`uniStreamClosed` so the closure is classified using the received type.
 
 Errors map to a `connection.Action`: `close_connection` (send
 CONNECTION_CLOSE) or `reset_stream` (abort the request stream with
@@ -162,9 +173,9 @@ takes the request bytes and checks whether they end inside a frame.
 | Request stream at or above the GOAWAY ID (§5.2), from `requestStarted` | `RequestRejected` | H3_REQUEST_REJECTED, stream |
 | `requestStarted` called with a stream ID or in a state it does not accept | `ShutdownError` | H3_INTERNAL_ERROR, stream |
 
-For the QPACK encoder stream, `processBytes` applies every complete
-instruction and returns the bytes consumed. `processInstruction` applies one,
-and returns `Incomplete` until it has fully arrived, for which
+For standalone QPACK encoder-stream parsing, `processBytes` applies every
+complete instruction and returns the bytes consumed. `processInstruction`
+applies one and returns `Incomplete` until it has fully arrived, for which
 `encoderStreamAction` returns null.
 
 The table's capacity starts at zero (RFC 9204 §3.2.3), so no insert succeeds
@@ -175,7 +186,8 @@ entry to refer to (`InvalidIndex`). Both close with QPACK_ENCODER_STREAM_ERROR.
 | Encoder-stream condition | Zig error | Wire code |
 |---|---|---|
 | Capacity above the advertised maximum (RFC 9204 §4.3.1) | `InvalidCapacity` | QPACK_ENCODER_STREAM_ERROR |
-| Entry larger than the table capacity (§3.2.2) | `EntryTooLarge`, `StringTooLarge`, `BufferTooSmall` | QPACK_ENCODER_STREAM_ERROR |
+| Entry larger than the current table capacity (§3.2.2), including when a string length prefix proves it cannot fit | `EntryTooLarge`, `StringTooLarge` | QPACK_ENCODER_STREAM_ERROR |
+| Insufficient scratch space while decoding or copying an entry | `BufferTooSmall` | QPACK_ENCODER_STREAM_ERROR |
 | Invalid static index, or a dynamic entry that was evicted or never inserted (§2.2.3, §3.1) | `InvalidIndex` | QPACK_ENCODER_STREAM_ERROR |
 | Malformed integer or Huffman string | `Overflow`, `InvalidCode`, `EosInValue` | QPACK_ENCODER_STREAM_ERROR |
 | No free slot for an entry that fits the capacity | `OutOfSlots` | H3_INTERNAL_ERROR |
