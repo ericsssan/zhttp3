@@ -17,6 +17,7 @@
 //   "server_types" → src/server/types.zig module
 
 const std = @import("std");
+const builtin = @import("builtin");
 const frame = @import("frame.zig");
 const settings_mod = @import("settings.zig");
 const stream_mod = @import("stream.zig");
@@ -726,7 +727,8 @@ pub fn Connection(comptime cfg: Config) type {
         /// Wire format: stream_type(0x00) | SETTINGS frame | optional GREASE frame
         ///
         /// The caller sends these bytes on a freshly opened unidirectional QUIC
-        /// stream before any other frames.
+        /// stream before any other frames. Build the opening once and retain
+        /// its bytes until the entire opening has been sent.
         pub fn buildControlStreamOpening(self: *const Self, buf: []u8) Error!usize {
             // Inline the stream opening rather than delegating, to keep the
             // error set narrow (stream_mod.Error includes DuplicateSetting
@@ -734,9 +736,14 @@ pub fn Connection(comptime cfg: Config) type {
             var pos: usize = 0;
             pos += varint.encode(buf[pos..], stream_mod.StreamType.control) catch return error.BufferTooSmall;
             if (cfg.grease) {
-                // Sample compact identifiers to keep the opening's wire overhead small.
+                // Use the first reserved value when threaded IO is unavailable.
                 var indices: [2]u8 = undefined;
-                std.Io.Threaded.global_single_threaded.io().random(&indices);
+                switch (builtin.os.tag) {
+                    .linux, .windows, .macos, .freebsd, .netbsd, .openbsd, .dragonfly, .wasi, .haiku => {
+                        std.Io.Threaded.global_single_threaded.io().random(&indices);
+                    },
+                    else => indices = .{ 0, 0 },
+                }
                 pos += settings_mod.encodeFrameWithGrease(self.local_settings, greaseCode(indices[0]), buf[pos..]) catch
                     return error.BufferTooSmall;
                 pos += frame.writeHeader(buf[pos..], greaseCode(indices[1]), 0) catch return error.BufferTooSmall;
