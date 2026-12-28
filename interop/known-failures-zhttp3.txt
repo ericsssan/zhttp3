@@ -1,0 +1,15 @@
+# h3spec cases about HTTP/3 and QPACK that fail.
+# One case name per line, as h3spec prints it.
+
+# zhttp3 rejects this from the frame header with H3_FRAME_ERROR.
+# h3spec expects H3_EXCESSIVE_LOAD.
+MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]
+
+# zhttp3 looks for repeats of the settings it knows, and ignores unknown ones.
+# RFC 9114 section 7.2.4 leaves rejecting a repeat optional.
+treats a repeated setting identifier as an error whatever its value [HTTP/3 7.2.4]
+
+# The example server reads the QPACK streams and discards their instructions,
+# as it uses no dynamic table (#21, #22).
+MUST send QPACK_ENCODER_STREAM_ERROR if a new dynamic table capacity value exceeds the limit [QPACK 4.3.1]
+MUST send QPACK_DECODER_STREAM_ERROR if Insert Count Increment is 0 [QPACK 4.4.3]
