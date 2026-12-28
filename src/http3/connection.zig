@@ -72,6 +72,9 @@ pub const Config = struct {
     /// DATA frames fails at about max_request_skipped_size / 2 bytes (8 KiB
     /// with the defaults). Raise this if clients send many small frames.
     max_request_skipped_size: usize = 16 * 1024,
+    /// Send a reserved SETTINGS parameter and control-stream frame (RFC 9114
+    /// §7.2.4.1 and §7.2.8).
+    grease: bool = true,
 };
 
 /// Upper bound for `Config.max_header_fields`: every regular field of a request
@@ -720,7 +723,7 @@ pub fn Connection(comptime cfg: Config) type {
 
         /// Produce the bytes to send when opening the server's control stream.
         ///
-        /// Wire format: stream_type(0x00) | SETTINGS frame
+        /// Wire format: stream_type(0x00) | SETTINGS frame | optional GREASE frame
         ///
         /// The caller sends these bytes on a freshly opened unidirectional QUIC
         /// stream before any other frames.
@@ -730,7 +733,16 @@ pub fn Connection(comptime cfg: Config) type {
             // which cannot be returned from a write operation).
             var pos: usize = 0;
             pos += varint.encode(buf[pos..], stream_mod.StreamType.control) catch return error.BufferTooSmall;
-            pos += settings_mod.encodeFrame(self.local_settings, buf[pos..]) catch return error.BufferTooSmall;
+            if (cfg.grease) {
+                // Sample compact identifiers to keep the opening's wire overhead small.
+                var indices: [2]u8 = undefined;
+                std.Io.Threaded.global_single_threaded.io().random(&indices);
+                pos += settings_mod.encodeFrameWithGrease(self.local_settings, greaseCode(indices[0]), buf[pos..]) catch
+                    return error.BufferTooSmall;
+                pos += frame.writeHeader(buf[pos..], greaseCode(indices[1]), 0) catch return error.BufferTooSmall;
+            } else {
+                pos += settings_mod.encodeFrame(self.local_settings, buf[pos..]) catch return error.BufferTooSmall;
+            }
             return pos;
         }
 
@@ -1444,25 +1456,42 @@ test "Connection: default state" {
     try std_.testing.expectEqual(@as(u64, 0), conn.next_push_id);
 }
 
-test "Connection.buildControlStreamOpening: correct bytes" {
-    const std_ = @import("std");
+test "Connection.buildControlStreamOpening: one GREASE setting and frame by default" {
     var conn: DefaultConn = .{};
     conn.init(.{ .qpack_max_table_capacity = 4096 });
 
     var buf: [64]u8 = undefined;
     const n = try conn.buildControlStreamOpening(&buf);
 
-    // First byte: stream type 0x00 (control).
-    try std_.testing.expectEqual(@as(u8, 0x00), buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x00), buf[0]);
 
-    // Remaining bytes: SETTINGS frame.
     const hdr = try frame.parseHeader(buf[1..n]);
-    try std_.testing.expectEqual(frame.FrameType.settings, hdr.frame_type);
+    try std.testing.expectEqual(frame.FrameType.settings, hdr.frame_type);
 
     const payload_start = 1 + hdr.header_len;
     const payload_end = payload_start + @as(usize, @intCast(hdr.payload_len));
-    const decoded = try settings_mod.decodePayload(buf[payload_start..payload_end]);
-    try std_.testing.expectEqual(@as(u64, 4096), decoded.qpack_max_table_capacity);
+    const payload = buf[payload_start..payload_end];
+    const known_id = try varint.decode(payload);
+    try std.testing.expectEqual(settings_mod.SettingId.qpack_max_table_capacity, known_id.value);
+    const known_value = try varint.decode(payload[known_id.consumed..]);
+    try std.testing.expectEqual(@as(u64, 4096), known_value.value);
+    const reserved = payload[known_id.consumed + known_value.consumed ..];
+    const reserved_id = try varint.decode(reserved);
+    try std.testing.expect(reserved_id.value >= 0x21 and (reserved_id.value - 0x21) % 0x1f == 0);
+    const reserved_value = try varint.decode(reserved[reserved_id.consumed..]);
+    try std.testing.expectEqual(reserved.len, reserved_id.consumed + reserved_value.consumed);
+
+    const reserved_frame = try frame.parseHeader(buf[payload_end..n]);
+    try std.testing.expect(reserved_frame.frame_type >= 0x21 and (reserved_frame.frame_type - 0x21) % 0x1f == 0);
+    try std.testing.expectEqual(@as(u64, 0), reserved_frame.payload_len);
+    try std.testing.expectEqual(n, payload_end + reserved_frame.header_len);
+}
+
+test "Connection.buildControlStreamOpening: GREASE can be disabled" {
+    const conn: Connection(.{ .grease = false }) = .{};
+    var buf: [3]u8 = undefined;
+    const n = try conn.buildControlStreamOpening(&buf);
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x04, 0x00 }, buf[0..n]);
 }
 
 test "Connection.processControlBytes: processes SETTINGS frame" {
@@ -1673,7 +1702,7 @@ test "control stream: unknown and GREASE frame types are still ignored" {
     var w: ControlWire = .{};
     try w.settings(.{});
     try w.raw(0x21, &.{ 1, 2, 3 }); // GREASE: 0x1f * 0 + 0x21
-    try w.raw(0x40, &.{}); // unassigned
+    try w.raw(0x2f, &.{}); // unassigned
     try w.raw(frame.FrameType.max_push_id, &.{7});
     try std.testing.expectEqual(w.len, try conn.processControlBytes(w.bytes()));
     try std.testing.expectEqual(@as(?u64, 7), conn.max_push_id);
@@ -2611,8 +2640,8 @@ const FrameWriter = struct {
     }
 };
 
-/// Reserved "grease" frame type 0x1f * N + 0x21 — RFC 9114 §7.2.8.
-fn greaseFrameType(n: u64) u64 {
+/// Reserved GREASE code — RFC 9114 §7.2.4.1 and §7.2.8.
+fn greaseCode(n: u64) u64 {
     return 0x1f * n + 0x21;
 }
 
@@ -2679,15 +2708,15 @@ test "Connection.processRequest: unknown and grease frames are skipped (#6)" {
     var w: FrameWriter = .{ .buf = &in_buf };
     // Unknown frames may come before, between and after the message frames
     // — RFC 9114 §4.1, §9.
-    try w.add(greaseFrameType(0), "before headers");
+    try w.add(greaseCode(0), "before headers");
     try w.addRequestHeaders("POST", "/upload");
     try w.add(frame.FrameType.data, "one ");
-    try w.add(greaseFrameType(1), "grease");
+    try w.add(greaseCode(1), "grease");
     try w.add(frame.FrameType.data, "two ");
-    try w.add(greaseFrameType(0x1234_5678), ""); // 8-byte type varint, empty payload
+    try w.add(greaseCode(0x1234_5678), ""); // 8-byte type varint, empty payload
     try w.add(0x2f, "unassigned type");
     try w.add(frame.FrameType.data, "three");
-    try w.add(greaseFrameType(7), "after body");
+    try w.add(greaseCode(7), "after body");
 
     var out_buf: [512]u8 = undefined;
     BodyCapture.reset();
@@ -2703,9 +2732,9 @@ test "Connection.processRequest: HEADERS, DATA, trailing HEADERS (#6)" {
     try w.addRequestHeaders("POST", "/upload");
     try w.add(frame.FrameType.data, "part 1, ");
     try w.add(frame.FrameType.data, "part 2");
-    try w.add(greaseFrameType(2), "x");
+    try w.add(greaseCode(2), "x");
     try w.addTrailers("x-checksum", "abc123");
-    try w.add(greaseFrameType(3), "unknown frames may follow trailers");
+    try w.add(greaseCode(3), "unknown frames may follow trailers");
 
     var out_buf: [512]u8 = undefined;
     BodyCapture.reset();
@@ -2983,7 +3012,7 @@ test "Connection.processRequest: DATA before HEADERS is FRAME_UNEXPECTED (#6)" {
     var conn: DefaultConn = .{};
     var in_buf: [512]u8 = undefined;
     var w: FrameWriter = .{ .buf = &in_buf };
-    try w.add(greaseFrameType(0), "");
+    try w.add(greaseCode(0), "");
     try w.add(frame.FrameType.data, "too early");
     try w.addRequestHeaders("POST", "/upload");
 
@@ -3055,7 +3084,7 @@ test "Connection.processRequest: truncated final frame returns Incomplete (#6)" 
     }
 
     // A truncated unknown frame is just as incomplete.
-    try w.add(greaseFrameType(4), "grease payload");
+    try w.add(greaseCode(4), "grease payload");
     BodyCapture.reset();
     try std.testing.expectError(
         error.Incomplete,
@@ -3070,7 +3099,7 @@ test "Connection.processRequest: no HEADERS frame returns Incomplete (#6)" {
     var w: FrameWriter = .{ .buf = &in_buf };
     var out_buf: [512]u8 = undefined;
     try std.testing.expectError(error.Incomplete, conn.processRequest(w.bytes(), &out_buf, okHandler));
-    try w.add(greaseFrameType(0), "only grease");
+    try w.add(greaseCode(0), "only grease");
     try std.testing.expectError(error.Incomplete, conn.processRequest(w.bytes(), &out_buf, okHandler));
 }
 
@@ -3150,16 +3179,16 @@ test "Connection.processRequest: unknown frames and trailers are bounded by max_
     // Exactly the limit.
     var in_buf: [512]u8 = undefined;
     var w: FrameWriter = .{ .buf = &in_buf };
-    try w.add(greaseFrameType(0), "0123456789");
+    try w.add(greaseCode(0), "0123456789");
     try w.addRequestHeaders("POST", "/upload");
     try w.add(frame.FrameType.data, "body");
-    try w.add(greaseFrameType(1), "abcdef");
+    try w.add(greaseCode(1), "abcdef");
     BodyCapture.reset();
     _ = try conn.processRequest(w.bytes(), &out_buf, BodyCapture.h);
     try std.testing.expectEqualStrings("body", BodyCapture.seen());
 
     // One more frame is over.
-    try w.add(greaseFrameType(2), "x");
+    try w.add(greaseCode(2), "x");
     BodyCapture.reset();
     try std.testing.expectError(
         error.SkippedFramesTooLarge,
@@ -3170,7 +3199,7 @@ test "Connection.processRequest: unknown frames and trailers are bounded by max_
     // Trailers count toward the same limit.
     w.pos = 0;
     try w.addRequestHeaders("POST", "/upload");
-    try w.add(greaseFrameType(0), "0123456789");
+    try w.add(greaseCode(0), "0123456789");
     try w.addTrailers("x-checksum", "abc123");
     try std.testing.expectError(
         error.SkippedFramesTooLarge,
@@ -3184,7 +3213,7 @@ test "Connection.processRequest: huge unknown frame or trailers rejected from th
     // without a usize cast (32-bit targets, #2).
     var conn: DefaultConn = .{};
     var out_buf: [512]u8 = undefined;
-    for ([_]u64{ greaseFrameType(5), frame.FrameType.headers }) |t| {
+    for ([_]u64{ greaseCode(5), frame.FrameType.headers }) |t| {
         var in_buf: [512]u8 = undefined;
         var w: FrameWriter = .{ .buf = &in_buf };
         try w.addRequestHeaders("POST", "/upload");
@@ -3202,7 +3231,7 @@ test "Connection.processRequest: floods of empty frames are bounded (#6)" {
     // and dropped. 40 empty frames are 80 bytes of frame headers.
     var conn: Connection(.{ .max_request_skipped_size = 64 }) = .{};
     var out_buf: [512]u8 = undefined;
-    for ([_]u64{ greaseFrameType(0), frame.FrameType.data }) |t| {
+    for ([_]u64{ greaseCode(0), frame.FrameType.data }) |t| {
         var in_buf: [512]u8 = undefined;
         var w: FrameWriter = .{ .buf = &in_buf };
         try w.addRequestHeaders("POST", "/upload");
@@ -3224,7 +3253,7 @@ test "Connection.processRequest: header block over max_request_header_block, no 
 
     for ([_]u64{ 101, 1 << 40 }) |declared| {
         var w: FrameWriter = .{ .buf = &in_buf };
-        try w.add(greaseFrameType(0), ""); // the limit applies after skipped frames too
+        try w.add(greaseCode(0), ""); // the limit applies after skipped frames too
         w.pos += try frame.writeHeader(in_buf[w.pos..], frame.FrameType.headers, declared);
         try std.testing.expectError(
             error.HeaderBlockTooLarge,

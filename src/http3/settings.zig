@@ -147,9 +147,18 @@ pub fn decodePayload(payload: []const u8) DecodeError!Settings {
 /// Encode a full SETTINGS frame (header + payload) into `buf`.
 /// Returns bytes written.
 pub fn encodeFrame(settings: Settings, buf: []u8) Error!usize {
+    return encodeFrameWithGrease(settings, null, buf);
+}
+
+/// Encode a SETTINGS frame with an optional RFC 9114 §7.2.4.1 identifier.
+pub fn encodeFrameWithGrease(settings: Settings, grease_id: ?u64, buf: []u8) Error!usize {
     // Encode payload into a temporary buffer to determine its length.
     var tmp: [64]u8 = undefined;
-    const payload_len = try encodePayload(settings, &tmp);
+    var payload_len = try encodePayload(settings, &tmp);
+    if (grease_id) |id| {
+        payload_len += try varint.encode(tmp[payload_len..], id);
+        payload_len += try varint.encode(tmp[payload_len..], 0);
+    }
 
     var pos: usize = 0;
     pos += try frame.writeHeader(buf[pos..], frame.FrameType.settings, payload_len);
@@ -198,18 +207,20 @@ test "encodePayload / decodePayload: all three settings" {
     try std2.testing.expectEqual(s.qpack_blocked_streams, decoded.qpack_blocked_streams);
 }
 
-test "decodePayload: unknown setting is ignored" {
+test "decodePayload: unknown and GREASE settings are ignored" {
     const std2 = @import("std");
     var buf: [16]u8 = undefined;
     var pos: usize = 0;
-    // Write unknown id=0xff value=1 followed by known qpack_max=512
+    // An unknown setting and a reserved GREASE setting precede a known setting.
     pos += try varint.encode(buf[pos..], 0xff);
     pos += try varint.encode(buf[pos..], 1);
+    pos += try varint.encode(buf[pos..], 0x40); // 0x1f * 1 + 0x21
+    pos += try varint.encode(buf[pos..], 4096);
     pos += try varint.encode(buf[pos..], SettingId.qpack_max_table_capacity);
     pos += try varint.encode(buf[pos..], 512);
 
     const decoded = try decodePayload(buf[0..pos]);
-    try std2.testing.expectEqual(@as(u64, 512), decoded.qpack_max_table_capacity);
+    try std2.testing.expectEqual(Settings{ .qpack_max_table_capacity = 512 }, decoded);
 }
 
 test "decodePayload: duplicate setting returns error" {

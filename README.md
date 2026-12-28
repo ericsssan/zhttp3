@@ -69,6 +69,11 @@ read the client's [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218) Priority
 header as a `server.Priority`. Urgency ranges from 0 (highest) to 7 (lowest).
 The defaults are urgency 3 and incremental false.
 
+`buildControlStreamOpening` sends one reserved SETTINGS parameter and one
+empty reserved frame after SETTINGS by default (HTTP/3 GREASE). These add
+at most six bytes to the opening. Pass `.{ .grease = false }` to
+`http3.Connection` to disable sending both.
+
 Pass every unidirectional stream the client opens to the connection. Keep a
 `http3.UniStream` per stream:
 
