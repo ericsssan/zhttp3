@@ -53,11 +53,12 @@ check() {
     name=$1 want=$2 body=$3
     shift 3
     : >body
-    got=$(h3 --output body --write-out '%{http_version} %{http_code}' "$@") || true
-    if [ "$got" = "3 $want" ] && { [ "$body" = - ] || cmp -s body "$body"; }; then
+    code=0
+    got=$(h3 --output body --write-out '%{http_version} %{http_code}' "$@") || code=$?
+    if [ "$code" = 0 ] && [ "$got" = "3 $want" ] && { [ "$body" = - ] || cmp -s body "$body"; }; then
         result pass "$name"
     else
-        result FAIL "$name (got HTTP ${got:-nothing})"
+        result FAIL "$name (got HTTP ${got:-nothing}, curl exit $code)"
     fi
 }
 
@@ -77,14 +78,16 @@ check "GET, unknown path" 404 empty "$url/nope"
 
 # More requests than the server allows streams open at once, so it has to
 # raise the limit along the way.
-got=$(h3 --output /dev/null --write-out '%{http_code} %{num_connects}\n' \
-    "$url/healthz?n=[1-100]") || true
+# --fail-early, or the exit status would be that of the last request alone.
+code=0
+got=$(h3 --fail-early --output /dev/null --write-out '%{http_code} %{num_connects}\n' \
+    "$url/healthz?n=[1-100]") || code=$?
 ok=$(echo "$got" | grep -c '^200 ' || true)
 connects=$(echo "$got" | awk '{ n += $2 } END { print n + 0 }')
-if [ "$ok" = 100 ] && [ "$connects" = 1 ]; then
+if [ "$code" = 0 ] && [ "$ok" = 100 ] && [ "$connects" = 1 ]; then
     result pass "100 requests on one connection"
 else
-    result FAIL "100 requests on one connection ($ok succeeded, $connects connections)"
+    result FAIL "100 requests on one connection ($ok succeeded, $connects connections, curl exit $code)"
 fi
 
 if ! kill -TERM "$pid" 2>/dev/null || ! wait "$pid"; then
