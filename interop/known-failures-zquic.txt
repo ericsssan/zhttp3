@@ -1,0 +1,19 @@
+# h3spec cases about QUIC and TLS that fail. zquic implements both.
+# One case name per line, as h3spec prints it.
+
+MUST send CRYPTO_BUFFER_EXCEEDED if CRYPTO data is buffered beyond the limit [Transport 7.5]
+MUST send FRAME_ENCODING_ERROR if invalid MAX_STREAMS is received [Transport 19.11]
+MUST send PROTOCOL_VIOLATION if NEW_TOKEN is received [Transport 19.7]
+MUST send PROTOCOL_VIOLATION if reserved bits in Handshake are non-zero [Transport 17.2]
+MUST send PROTOCOL_VIOLATION if reserved bits in Short are non-zero [Transport 17.3.1]
+MUST send PROTOCOL_VIOLATION on no frames [Transport 12.4]
+MUST send STREAM_LIMIT_ERROR or FRAME_ENCODING_ERROR if invalid STREAMS_BLOCKED is received [Transport 19.14]
+MUST send STREAM_STATE_ERROR if MAX_STREAM_DATA is received for a receive-only stream [Transport 19.10]
+MUST send STREAM_STATE_ERROR if MAX_STREAM_DATA is received for a stream that has not yet been created [Transport 19.10]
+MUST send STREAM_STATE_ERROR if RESET_STREAM is received for a send-only stream [Transport 19.4]
+MUST send STREAM_STATE_ERROR if STOP_SENDING is received for a non-existing stream [Transport 19.5]
+MUST send TRANSPORT_PARAMETER_ERROR if initial_max_streams_bidi > 2^60 [Transport 18.2]
+MUST send TRANSPORT_PARAMETER_ERROR if initial_max_streams_uni > 2^60 [Transport 18.2]
+MUST send unexpected_message TLS alert if EndOfEarlyData is received [TLS 8.3]
+MUST send unexpected_message TLS alert if KeyUpdate in 1-RTT is received [TLS 6]
+MUST send unexpected_message TLS alert if KeyUpdate in Handshake is received [TLS 6]

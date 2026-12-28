@@ -42,6 +42,22 @@ only if no line of its output starts with `error:`.
 If a target saves an input, report it privately as described in
 [SECURITY.md](SECURITY.md). Do not attach it to a public issue.
 
+CI also runs the example server against
+[h3spec](https://github.com/kazu-yamamoto/h3spec) and against curl over
+HTTP/3. To do the same locally, build the server and pass each script the
+tool to test with:
+
+```sh
+zig build example-server
+interop/h3spec.sh zig-out/bin/example-server /path/to/h3spec
+interop/curl.sh zig-out/bin/example-server /path/to/curl
+```
+
+[The workflow](.github/workflows/interop.yml) names the versions it uses.
+h3spec cases that fail today are listed in `interop/known-failures-*.txt`. A
+failure that is not listed fails the job. When a change fixes a listed case,
+remove its line.
+
 Use Zig 0.17.0, the version pinned in CI, to run the same formatting check locally.
 
 ```sh
