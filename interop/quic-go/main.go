@@ -69,6 +69,17 @@ func run(addr, certPath string) error {
 	}
 	fmt.Println("POST and read-back passed")
 
+	// The fixture's quic-go version writes the request body in 8 KiB chunks.
+	// The runner checks the received DATA frame count in the server log.
+	var payload strings.Builder
+	for i := 0; i < 4096; i++ {
+		fmt.Fprintf(&payload, "%05d\n", i)
+	}
+	if err := check(http.MethodPost, "/echo", payload.String(), http.StatusOK, payload.String()); err != nil {
+		return fmt.Errorf("POST and 24 KiB echo: %w", err)
+	}
+	fmt.Println("POST and 24 KiB echo passed (byte comparison)")
+
 	// Exceed the server's initial request stream limit using sequential requests.
 	for i := 1; i <= 100; i++ {
 		if err := check(http.MethodGet, "/healthz", "", http.StatusOK, "ok\n"); err != nil {
@@ -93,8 +104,11 @@ func checkResponse(ctx context.Context, client *http3.ClientConn, method, url, p
 	if err != nil {
 		return err
 	}
-	if resp.ProtoMajor != 3 || resp.StatusCode != wantStatus || string(body) != wantBody {
-		return fmt.Errorf("got %s status %d with body %q, want HTTP/3 status %d with body %q", resp.Proto, resp.StatusCode, body, wantStatus, wantBody)
+	if resp.ProtoMajor != 3 || resp.StatusCode != wantStatus {
+		return fmt.Errorf("got %s status %d, want HTTP/3 status %d", resp.Proto, resp.StatusCode, wantStatus)
+	}
+	if string(body) != wantBody {
+		return fmt.Errorf("response body differs (read %d bytes, expected %d)", len(body), len(wantBody))
 	}
 	return nil
 }
