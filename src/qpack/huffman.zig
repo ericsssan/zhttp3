@@ -327,6 +327,64 @@ pub fn encode(str: []const u8, dst: []u8) error{BufferTooSmall}!usize {
     return out;
 }
 
+const DecodeEntry = packed struct(u16) {
+    // A terminal entry stores a symbol and its full code length. With bits
+    // zero, value is a continuation row, or zero for an unused entry.
+    value: u11 = 0,
+    bits: u5 = 0,
+};
+
+const decode_table = table: {
+    @setEvalBranchQuota(100_000);
+    // A code is at most 30 bits, so it can add at most three continuation rows.
+    const Row = [256]DecodeEntry;
+    var rows: [1 + 3 * encode_table.len]Row = @splat(@as(Row, @splat(.{})));
+    var used: usize = 1;
+
+    for (encode_table, 0..) |entry, symbol| {
+        var row: usize = 0;
+        var remaining = entry.bits;
+        while (remaining > 8) {
+            remaining -= 8;
+            const prefix: u8 = @truncate(entry.code >> remaining);
+            const slot = &rows[row][prefix];
+            std.debug.assert(slot.bits == 0);
+            if (slot.value == 0) {
+                slot.value = @intCast(used);
+                used += 1;
+            }
+            row = slot.value;
+        }
+
+        // Fill every suffix after the code so short symbols share one lookup.
+        const suffix_bits: u4 = 8 - @as(u4, @intCast(remaining));
+        const count = @as(usize, 1) << suffix_bits;
+        const mask = (@as(u32, 1) << remaining) - 1;
+        const first = @as(usize, @intCast(entry.code & mask)) << suffix_bits;
+        for (rows[row][first..][0..count]) |*slot| {
+            std.debug.assert(slot.bits == 0 and slot.value == 0);
+            slot.* = .{ .value = @intCast(symbol), .bits = entry.bits };
+        }
+    }
+
+    break :table rows[0..used].*;
+};
+
+fn lookup(bit_buf: u64, bit_count: u6) DecodeEntry {
+    // Left-align the next code. Zeroes beyond the input are only for indexing,
+    // and the caller checks that all bits in a terminal entry were present.
+    const shift: u6 = @intCast(64 - @as(u7, bit_count));
+    var prefix: u32 = @truncate((bit_buf << shift) >> 32);
+    var entry = decode_table[0][prefix >> 24];
+    var remaining = bit_count;
+    while (entry.bits == 0 and entry.value != 0 and remaining > 8) {
+        remaining -= 8;
+        prefix <<= 8;
+        entry = decode_table[entry.value][prefix >> 24];
+    }
+    return entry;
+}
+
 /// Huffman-decodes `src` into `dst`.
 /// Returns the number of bytes written to `dst`.
 pub fn decode(src: []const u8, dst: []u8) error{ InvalidCode, BufferTooSmall, EosInValue }!usize {
@@ -345,35 +403,22 @@ pub fn decode(src: []const u8, dst: []u8) error{ InvalidCode, BufferTooSmall, Eo
 
         if (bit_count == 0) break;
 
-        // Scan for a matching Huffman symbol.
-        var matched = false;
-        for (encode_table, 0..) |entry, sym| {
-            if (@as(u7, entry.bits) > @as(u7, bit_count)) continue;
-            const shift: u6 = bit_count - @as(u6, entry.bits);
-            const mask: u64 = (@as(u64, 1) << @as(u6, entry.bits)) - 1;
-            if ((bit_buf >> shift) & mask == entry.code) {
-                if (sym == EOS) return error.EosInValue;
-                if (out >= dst.len) return error.BufferTooSmall;
-                dst[out] = @intCast(sym);
-                out += 1;
-                bit_count -= @as(u6, entry.bits);
-                bit_buf = if (bit_count > 0)
-                    bit_buf & ((@as(u64, 1) << bit_count) - 1)
-                else
-                    0;
-                matched = true;
-                break;
-            }
-        }
-
-        if (!matched) {
+        const entry = lookup(bit_buf, bit_count);
+        if (entry.bits == 0 or entry.bits > bit_count) {
             // Valid end: remaining bits are all-1s padding (≤ 7 bits, src exhausted).
-            if (src_pos >= src.len and @as(u7, bit_count) <= 7) {
+            if (src_pos == src.len and bit_count <= 7) {
                 const mask: u64 = (@as(u64, 1) << bit_count) - 1;
                 if (bit_buf & mask == mask) break;
             }
             return error.InvalidCode;
         }
+
+        if (entry.value == EOS) return error.EosInValue;
+        if (out >= dst.len) return error.BufferTooSmall;
+        dst[out] = @intCast(entry.value);
+        out += 1;
+        bit_count -= entry.bits;
+        bit_buf &= (@as(u64, 1) << bit_count) - 1;
     }
 
     return out;
@@ -428,22 +473,65 @@ test "encode: custom-value matches RFC 7541 §C.4.3" {
     try std.testing.expectEqualSlices(u8, &expected, buf[0..n]);
 }
 
-test "decode: www.example.com" {
-    const encoded = [_]u8{ 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff };
+test "decode RFC 7541 Appendix C.4 strings" {
+    const vectors = [_]struct { plain: []const u8, encoded: []const u8 }{
+        .{ .plain = "www.example.com", .encoded = "\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff" },
+        .{ .plain = "no-cache", .encoded = "\xa8\xeb\x10\x64\x9c\xbf" },
+        .{ .plain = "custom-key", .encoded = "\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f" },
+        .{ .plain = "custom-value", .encoded = "\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf" },
+    };
     var dst: [64]u8 = undefined;
-    const n = try decode(&encoded, &dst);
-    try std.testing.expectEqualStrings("www.example.com", dst[0..n]);
+    for (vectors) |vector| {
+        const n = try decode(vector.encoded, dst[0..vector.plain.len]);
+        try std.testing.expectEqualStrings(vector.plain, dst[0..n]);
+        try std.testing.expectError(error.BufferTooSmall, decode(vector.encoded, dst[0 .. vector.plain.len - 1]));
+    }
+}
+
+test "decode all single byte symbols" {
+    for (0..EOS) |symbol| {
+        const plain = [_]u8{@intCast(symbol)};
+        var encoded: [4]u8 = undefined;
+        var dst: [1]u8 = undefined;
+        const len = try encode(&plain, &encoded);
+        try std.testing.expectEqual(@as(usize, 1), try decode(encoded[0..len], &dst));
+        try std.testing.expectEqual(plain, dst);
+    }
+}
+
+test "decode EOS and padding" {
+    var dst: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try decode("", dst[0..0]));
+    // 'a' is 00011, followed by three one bits to complete the byte.
+    try std.testing.expectEqual(@as(usize, 1), try decode("\x1f", &dst));
+    try std.testing.expectEqual(@as(u8, 'a'), dst[0]);
+    try std.testing.expectError(error.InvalidCode, decode("\x1e", &dst));
+    try std.testing.expectError(error.InvalidCode, decode("\x1f\xff", &dst));
+    try std.testing.expectError(error.EosInValue, decode("\xff\xff\xff\xff", dst[0..0]));
 }
 
 test "encode/decode round-trip" {
     const strings = [_][]const u8{
+        "",
         "GET",
         "https",
         "/index.html",
+        "/search?q=table+lookup&sort=recent",
+        "www.example.com",
         "application/json",
         "text/html; charset=utf-8",
+        "gzip, deflate, br",
         "no-cache",
         "max-age=3600",
+        "private, max-age=0, must-revalidate",
+        "Mon, 21 Oct 2013 20:13:21 GMT",
+        "en-US,en;q=0.9",
+        "custom-key",
+        "custom-value",
+        "https://www.example.com/assets/app.css",
+        "ExampleBrowser/1.0 (Macintosh; arm64)",
+        "session=example; Path=/; Secure; SameSite=Lax",
+        "form-data; name=\"document\"; filename=\"caf\xc3\xa9.txt\"",
     };
     var enc_buf: [256]u8 = undefined;
     var dec_buf: [256]u8 = undefined;

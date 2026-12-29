@@ -29,11 +29,16 @@ fn healthz(_: *const server.Request, res: *server.Response) void {
 /// A reply to HEAD has no body.
 fn healthzHead(_: *const server.Request, _: *server.Response) void {}
 
+fn echo(req: *const server.Request, res: *server.Response) void {
+    res.body = req.body;
+}
+
 const Routes = server.Router(.{
     .{ "GET", "/healthz", healthz },
     .{ "HEAD", "/healthz", healthzHead },
     .{ "GET", "/v1/get", server.handlers.kv.kvGet },
     .{ "POST", "/v1/set", server.handlers.kv.kvSet },
+    .{ "POST", "/echo", echo },
 });
 
 // ---- Limits ---------------------------------------------------------------
@@ -50,7 +55,7 @@ const max_datagram = 1500;
 
 const h3_config: http3.connection.Config = .{
     .max_request_header_block = 8 * 1024,
-    .max_request_body_size = 8 * 1024,
+    .max_request_body_size = 24 * 1024,
     .max_request_skipped_size = 4 * 1024,
 };
 const H3 = http3.connection.Connection(h3_config);
@@ -81,10 +86,31 @@ const Request = struct {
         done,
     },
     in: std.ArrayList(u8) = .empty,
-    out: [8 * 1024]u8 = undefined,
+    // Allow /echo to return a full request body, plus frame and header bytes.
+    out: [h3_config.max_request_body_size + 1024]u8 = undefined,
     out_len: usize = 0,
     sent: usize = 0,
 };
+
+// Report HTTP/3 DATA frames separately from QUIC's stream chunks so the
+// interop checks can verify how the client split its body.
+fn logMultiFrameBody(request: []const u8) void {
+    var remaining = request;
+    var frames: usize = 0;
+    var bytes: usize = 0;
+    while (remaining.len > 0) {
+        const header = http3.frame.parseHeader(remaining) catch return;
+        remaining = remaining[header.header_len..];
+        if (header.payload_len > remaining.len) return;
+        const len: usize = @intCast(header.payload_len);
+        if (header.frame_type == http3.FrameType.data and len != 0) {
+            frames += 1;
+            bytes += len;
+        }
+        remaining = remaining[len..];
+    }
+    if (frames > 1) log.info("received {d} body bytes across {d} DATA frames", .{ bytes, frames });
+}
 
 const UniStream = struct {
     id: u62,
@@ -234,6 +260,7 @@ const Session = struct {
 
         if (r.state != .receiving or !s.quic.streamFinished(id)) return;
         if (s.h3.processRequest(r.in.items, &r.out, Routes.dispatch)) |n| {
+            logMultiFrameBody(r.in.items);
             r.out_len = n;
             r.state = .responding;
             r.in.clearAndFree(gpa);

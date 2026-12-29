@@ -223,6 +223,7 @@ pub fn controlErrorCode(err: ControlError) H3Error {
 /// as `.{}`, for each such stream and pass it to `processUniStream` and
 /// `uniStreamClosed`.
 pub const UniStream = struct {
+    /// The accepted stream type, or `.pending` until the type varint is complete.
     kind: Kind = .pending,
 
     pub const Kind = enum {
@@ -716,6 +717,9 @@ pub fn Connection(comptime cfg: Config) type {
 
         /// Set local settings. Call once before using the connection.
         /// (Default construction with `.{}` is also valid for zero-config use.)
+        /// Leave `qpack_max_table_capacity` and `qpack_blocked_streams` at
+        /// zero for this static-only connection. The caller supplies these
+        /// values and `init` stores them as given.
         pub fn init(self: *Self, local_settings: Settings) void {
             self.local_settings = local_settings;
         }
@@ -953,14 +957,16 @@ pub fn Connection(comptime cfg: Config) type {
         /// Returns how many bytes of `buf` are used up. Drop those, and pass
         /// the rest again with the bytes that follow them. A partial stream
         /// type (at most 7 bytes) uses up nothing.
+        /// The receive buffer needs room for 16 KiB + 16 bytes for the largest
+        /// control payload and its frame header. A complete stream type is
+        /// consumed even when the first frame is incomplete.
         ///
         /// What happens next depends on `stream.kind`:
         ///   control        frames are handled as by `processControlBytes`.
         ///   qpack_encoder, qpack_decoder
         ///                  only the type is used up. The bytes after it are
-        ///                  QPACK instructions for the caller to take. This
-        ///                  connection's QPACK is static-only and does not
-        ///                  read them, so they can be dropped.
+        ///                  unvalidated QPACK instructions. Discard them as
+        ///                  they arrive. This connection uses static-only QPACK.
         ///   ignored        everything is used up.
         ///
         /// Data that arrives with FIN is passed here first, then the closure
@@ -990,6 +996,7 @@ pub fn Connection(comptime cfg: Config) type {
         /// it opened. Closing the control or a QPACK stream is
         /// error.ClosedCriticalStream (RFC 9114 §6.2.1, RFC 9204 §4.2); any
         /// other stream may close, including before its type has arrived.
+        /// Pass data arriving with FIN to `processUniStream` before this call.
         ///
         /// This covers the peer's streams. A STOP_SENDING for our own control
         /// or QPACK stream closes a critical stream too: close the connection

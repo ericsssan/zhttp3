@@ -90,12 +90,13 @@ pub fn encode(
     // Encode RIC using the wraparound encoding (RFC 9204 §4.5.1.1).
     const encoded_ric: u64 = if (ric == 0) 0 else try encodeRequiredInsertCount(ric, dyn.?.max_capacity);
 
-    // Encode prefix into a small temp buffer (≤ 8 bytes is always sufficient).
+    // Stage the prefix before writing to buf. If either integer needs more
+    // space than remains in this buffer, int.encode returns BufferTooSmall.
     var prefix: [8]u8 = undefined;
     var p_pos: usize = 0;
     p_pos += try int.encode(prefix[p_pos..], 8, encoded_ric);
     p_pos += try int.encode(prefix[p_pos..], 7, delta_base);
-    // S bit = 0 → bit7 of the second prefix byte is already 0.
+    // int.encode leaves the sign bit in the first Delta Base byte at 0.
 
     if (buf.len < p_pos) return error.BufferTooSmall;
     @memcpy(buf[0..p_pos], prefix[0..p_pos]);

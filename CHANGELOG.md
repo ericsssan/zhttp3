@@ -164,6 +164,7 @@
 
 ### Fixed
 
+- `Headers.get()` uses the same length check as `Headers.items()`. (#36)
 - QPACK encoder stream: the table capacity applies to the decoded length of a
   Huffman-coded name or value, not the coded length, so an entry that fits
   (RFC 9204 §3.2.1) is accepted however long its coded form is. See the buffer
