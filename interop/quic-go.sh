@@ -32,6 +32,12 @@ done
 
 status=0
 "$client" "127.0.0.1:$port" cert.pem >results 2>&1 || status=$?
+if framing=$(grep -o 'received 24576 body bytes across [0-9][0-9]* DATA frames' server.log); then
+    echo "multi-frame POST passed ($framing)" >>results
+else
+    echo "FAIL: multi-frame POST (no 24 KiB body with multiple DATA frames)" >>results
+    status=1
+fi
 if ! kill -TERM "$pid" 2>/dev/null || ! wait "$pid"; then
     echo "FAIL: server shutdown" >>results
     status=1

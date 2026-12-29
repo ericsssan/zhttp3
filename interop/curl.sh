@@ -57,6 +57,8 @@ check() {
     got=$(h3 --output body --write-out '%{http_version} %{http_code}' "$@") || code=$?
     if [ "$code" = 0 ] && [ "$got" = "3 $want" ] && { [ "$body" = - ] || cmp -s body "$body"; }; then
         result pass "$name"
+    elif [ "$code" = 0 ] && [ "$got" = "3 $want" ]; then
+        result FAIL "$name (response body differs, received $(wc -c <body | tr -d ' ') bytes)"
     else
         result FAIL "$name (got HTTP ${got:-nothing}, curl exit $code)"
     fi
@@ -75,6 +77,18 @@ check "POST, 1 KiB body" 204 empty --data-binary @form "$url/v1/set"
 check "GET, 1 KiB response" 200 value "$url/v1/get?key=big"
 check "GET, unknown key" 404 missing "$url/v1/get?key=none"
 check "GET, unknown path" 404 empty "$url/nope"
+
+# Numbered lines make it possible to detect missing, repeated or reordered bytes.
+awk 'BEGIN { for (i = 0; i < 4096; i++) printf "%05d\n", i }' >payload
+# Stream the upload in rate-limited chunks. Verify the actual HTTP/3 framing
+# in the server log because QUIC may split even a single DATA frame.
+check "POST and 24 KiB echo (byte comparison)" 200 payload \
+    --request POST --upload-file payload --limit-rate 8K --max-filesize 24576 "$url/echo"
+if framing=$(grep -o 'received 24576 body bytes across [0-9][0-9]* DATA frames' server.log); then
+    result pass "multi-frame POST ($framing)"
+else
+    result FAIL "multi-frame POST (no 24 KiB body with multiple DATA frames)"
+fi
 
 # More requests than the server allows streams open at once, so it has to
 # raise the limit along the way.
