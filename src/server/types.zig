@@ -22,8 +22,10 @@ pub const Headers = struct {
         self.len += 1;
     }
 
+    /// Returns the first value with an exact name match, or null.
+    /// Like `items`, this requires `len` to be at most MAX_HEADERS.
     pub fn get(self: *const Headers, name: []const u8) ?[]const u8 {
-        for (self.fields[0..self.len]) |f| {
+        for (self.items()) |f| {
             if (std.mem.eql(u8, f.name, name)) return f.value;
         }
         return null;
@@ -124,8 +126,10 @@ const std = @import("std");
 test "Headers: add and get" {
     const std_ = @import("std");
     var h: Headers = .{};
+    try std_.testing.expectEqual(@as(?[]const u8, null), h.get("content-type"));
     try h.add("content-type", "application/json");
     try h.add("x-request-id", "abc-123");
+    try h.add("x-request-id", "def-456");
 
     try std_.testing.expectEqualStrings("application/json", h.get("content-type").?);
     try std_.testing.expectEqualStrings("abc-123", h.get("x-request-id").?);
@@ -185,9 +189,11 @@ test "Response.addPush: multiple pushes" {
 test "Headers.add: 65th header returns TooManyHeaders (#4)" {
     const std_ = @import("std");
     var h: Headers = .{};
-    for (0..MAX_HEADERS) |_| try h.add("x", "y");
+    for (0..MAX_HEADERS - 1) |_| try h.add("x", "y");
+    try h.add("content-type", "text/plain");
     try std_.testing.expectError(error.TooManyHeaders, h.add("one-too-many", "z"));
     try std_.testing.expectEqual(@as(usize, MAX_HEADERS), h.len);
+    try std_.testing.expectEqualStrings("text/plain", h.get("content-type").?);
     try std_.testing.expectEqual(@as(?[]const u8, null), h.get("one-too-many"));
 }
 
