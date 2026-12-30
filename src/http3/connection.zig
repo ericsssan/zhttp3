@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const authority_mod = @import("authority.zig");
 const frame = @import("frame.zig");
 const settings_mod = @import("settings.zig");
 const stream_mod = @import("stream.zig");
@@ -391,7 +392,10 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
     if (!isToken(req.method)) return error.InvalidFrame;
     if (std.mem.eql(u8, req.method, "CONNECT")) {
         const authority = req.authority orelse return error.InvalidFrame;
-        if (req.scheme != null or path != null or !validAuthority(authority)) return error.InvalidFrame;
+        if (req.scheme != null or path != null) return error.InvalidFrame;
+        // RFC 9110 §9.3.6: CONNECT has no default port.
+        const target = authority_mod.parse(authority) orelse return error.InvalidFrame;
+        if (target.port == null) return error.InvalidFrame;
         // CONNECT DATA carries tunnel bytes rather than content (RFC 9114 §4.4).
         return req;
     }
@@ -404,7 +408,7 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
     if (target[0] != '/' and !(std.mem.eql(u8, target, "*") and std.mem.eql(u8, req.method, "OPTIONS")))
         return error.InvalidFrame;
     if (req.authority) |authority| {
-        if (std.mem.indexOfAny(u8, authority, invalid_authority_chars) != null) return error.InvalidFrame;
+        if (std.mem.indexOfAny(u8, authority, authority_mod.invalid_chars) != null) return error.InvalidFrame;
     }
 
     if (isHttpScheme(scheme)) {
@@ -417,7 +421,7 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
             }
         }
         const authority = req.authority orelse return error.InvalidFrame;
-        if (!validAuthority(authority)) return error.InvalidFrame;
+        if (authority_mod.parse(authority) == null) return error.InvalidFrame;
     }
 
     if (std.mem.indexOfScalar(u8, target, '?')) |q| {
@@ -430,15 +434,6 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
         if (length != body.len) return error.InvalidFrame;
     }
     return req;
-}
-
-const invalid_authority_chars = "/?# \t\\";
-
-fn validAuthority(value: []const u8) bool {
-    // HTTP(S) and CONNECT require a host and exclude userinfo.
-    // RFC 9110 §§4.2.1–4.2.2 and RFC 9114 §§4.3.1, 4.4.
-    return value.len != 0 and value[0] != ':' and
-        std.mem.indexOfAny(u8, value, invalid_authority_chars ++ "@") == null;
 }
 
 fn isHttpScheme(scheme: []const u8) bool {
@@ -594,10 +589,11 @@ fn validatePushPromise(p: *const PushPromise) Error!void {
     if (!isScheme(s)) return error.InvalidPushPromise;
     // The server must name the authority it is pushing for (§4.6).
     const a = authority orelse return error.InvalidPushPromise;
-    // Only http and https forbid userinfo (§4.3.1).
+    // Only http and https are known to be a host and port without userinfo
+    // (§4.3.1).
     if (isHttpScheme(s)) {
-        if (!validAuthority(a)) return error.InvalidPushPromise;
-    } else if (a.len == 0 or std.mem.indexOfAny(u8, a, invalid_authority_chars) != null) {
+        if (authority_mod.parse(a) == null) return error.InvalidPushPromise;
+    } else if (a.len == 0 or std.mem.indexOfAny(u8, a, authority_mod.invalid_chars) != null) {
         return error.InvalidPushPromise;
     }
 }
@@ -1359,7 +1355,8 @@ pub fn Connection(comptime cfg: Config) type {
         /// `:authority` is missing or invalid, content-length is not a single
         /// 0, or a header would make the request malformed (RFC 9114 §4.3.1,
         /// §4.6). `:authority` cannot be empty, and for http and https it
-        /// needs a host and no userinfo. A Host field must equal it.
+        /// must be a host and optional port, with no userinfo. A Host field
+        /// must equal it.
         pub fn buildPushPromise(
             self: *const Self,
             push_id: u64,
@@ -3451,6 +3448,54 @@ test "request validation #12: Host fallback uses HTTP authority value rules" {
     }
 }
 
+test "request validation #24: http and https parse the authority as host and port" {
+    const valid = [_][]const u8{ "host", "host:443", "host:", "host:0", "host:00443", "host:65535", "[::1]", "[::1]:443", "[::1]:", "[v1.a:b]:443" };
+    const invalid = [_][]const u8{ "host:abc", "host:65536", "host:-1", "host:443:443", "::1", "2001:db8::1", "[::1", "::1]", "[]", "[::1%25en0]", "[::1]443", "[::1]:abc" };
+    for ([_][]const u8{ "http", "https", "HTTPS" }) |scheme| {
+        var fields = requestFields();
+        fields[2].value = scheme;
+        // The authority can come from :authority or from Host.
+        for ([_][]const u8{ ":authority", "host" }) |name| {
+            fields[3].name = name;
+            for (valid) |value| {
+                fields[3].value = value;
+                try expectRequestFields(&fields, null, true);
+            }
+            for (invalid) |value| {
+                fields[3].value = value;
+                try expectRequestFields(&fields, null, false);
+            }
+        }
+    }
+}
+
+test "request validation #24: other schemes do not parse the authority" {
+    var fields = requestFields();
+    fields[2].value = "foo";
+    for ([_][]const u8{ "", ":443", "host:abc", "host:65536", "::1", "[::1", "[::1]443" }) |value| {
+        fields[3].value = value;
+        try expectRequestFields(&fields, null, true);
+    }
+}
+
+test "request validation #24: CONNECT needs a host and a port" {
+    var fields = [_]QpackField{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "" },
+    };
+    for ([_][]const u8{ "host:443", "host:0", "host:00443", "192.0.2.1:65535", "[::1]:443", "[v1.a:b]:443" }) |value| {
+        fields[1].value = value;
+        try expectRequestFields(&fields, null, true);
+    }
+    for ([_][]const u8{ "host", "host:", "host:abc", "host:65536", "[::1]", "[::1]:", "[::1", "[::1:443", "[::1]443", "::1:443" }) |value| {
+        fields[1].value = value;
+        try expectRequestFields(&fields, null, false);
+    }
+    // Host does not supply a missing port.
+    fields[1].value = "host";
+    try expectRequestFields(&(fields ++ [1]QpackField{.{ .name = "host", .value = "host:443" }}), null, false);
+}
+
 test "request validation #12: rejects repeated, unknown, response and late pseudo-headers" {
     const fields = requestFields();
     for (fields) |field| {
@@ -3845,6 +3890,16 @@ test "push promise validation #54: userinfo only outside http and https" {
             try expectPushFields("GET", "/", &.{ scheme, .{ .name = ":authority", .value = value } }, !http);
         for ([_][]const u8{ "", "a b", "a\tb", "a/b", "a?b", "a#b", "a\\b", "a\r\nb", "a\rb", "a\nb" }) |value|
             try expectPushFields("GET", "/", &.{ scheme, .{ .name = ":authority", .value = value } }, false);
+    }
+}
+
+test "push promise validation #24: http and https parse :authority as host and port" {
+    for ([_][]const u8{ "https", "foo" }) |name| {
+        const scheme: server_types.HeaderField = .{ .name = ":scheme", .value = name };
+        for ([_][]const u8{ "host:443", "host:", "[::1]:443" }) |value|
+            try expectPushFields("GET", "/", &.{ scheme, .{ .name = ":authority", .value = value } }, true);
+        for ([_][]const u8{ "host:abc", "host:65536", "[::1", "[::1]443", "::1" }) |value|
+            try expectPushFields("GET", "/", &.{ scheme, .{ .name = ":authority", .value = value } }, std.mem.eql(u8, name, "foo"));
     }
 }
 

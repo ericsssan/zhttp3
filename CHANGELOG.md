@@ -93,6 +93,17 @@
   cover method, scheme, path, and authority values. Field values reject
   leading and trailing space or tab and ASCII controls other than an interior
   tab (RFC 9114 §10.3). (#12)
+- The authority of http, https and CONNECT requests is parsed as a host and
+  port, whether it comes from `:authority` or, for http and https, from Host.
+  (#24)
+  - A port that is not a decimal number up to 65535, an unclosed or invalid
+    IP literal in brackets, an IPv6 address without brackets or with a zone
+    identifier, and text between `]` and the port return `InvalidFrame`,
+    mapped to H3_MESSAGE_ERROR (RFC 3986 §§3.2.2–3.2.3).
+  - CONNECT without a port, or with an empty one, returns `InvalidFrame`
+    (RFC 9114 §4.4, RFC 9110 §9.3.6).
+  - An http or https push promise with such an `:authority` is left out of the
+    response, and `buildPushPromise` returns `InvalidPushPromise` for it.
 - `Request` exposes optional `scheme` and `authority`. For HTTP(S) requests
   without `:authority`, `authority` comes from the Host field. (#12)
 

@@ -155,12 +155,20 @@ and can then contain letters, digits, `+`, `-`, or `.`. For every scheme,
 `:path` must start with `/` or be exactly `*` for OPTIONS, and cannot
 contain space, tab, or `#`.
 
-For `http`, `https`, and ordinary CONNECT, the authority must contain a
-host and no userinfo. For every scheme, `:authority` cannot contain spaces,
-tabs, `/`, `?`, `#`, or backslashes. Other schemes allow userinfo in
-`:authority`. For `http` and `https`, `:authority` and Host must match byte
-for byte when both are present (RFC 9114 §§4.2–4.4 and RFC 9110
-§§4.2.1–4.2.2, 9.1).
+For every scheme, `:authority` cannot contain spaces, tabs, `/`, `?`, `#`, or
+backslashes. For `http`, `https`, and ordinary CONNECT, the authority is parsed
+as a host and port, without userinfo:
+
+- The host cannot be empty. An IPv6 address must be in brackets and have no
+  zone identifier. Brackets can also hold an RFC 3986 `IPvFuture` literal.
+- The port is a decimal number from 0 to 65535, and leading zeros are allowed.
+  `http` and `https` also accept `host` and `host:`, which mean the default
+  port. CONNECT has no default, so it needs a port.
+
+Other schemes allow userinfo in `:authority`, and their host and port are not
+checked. For `http` and `https`, `:authority` and Host must match byte for byte
+when both are present (RFC 9114 §§4.2–4.4, RFC 9110 §§4.2.1–4.2.2, 9.1, 9.3.6
+and RFC 3986 §§3.2.2–3.2.3).
 
 In headers and trailers, field names must be lowercase tokens. Field values
 cannot contain leading or trailing space or tab, or ASCII controls other
@@ -272,7 +280,7 @@ others. The caller writes the pushed response; for a HEAD promise, send no
 DATA.
 
 `:authority` cannot be empty and follows the request rules above: `http` and
-`https` need a host and no userinfo. A Host field must equal it.
+`https` need a valid host and port, with no userinfo. A Host field must equal it.
 `content-length`, if present, must be a single 0. Other fields follow the
 request rules. An invalid promise is left out and the response is still sent
 (RFC 9114 §§4.3.1, 4.6).

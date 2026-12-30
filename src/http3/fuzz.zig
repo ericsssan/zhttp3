@@ -5,6 +5,7 @@
 // are in src/qpack/fuzz.zig.
 
 const std = @import("std");
+const authority = @import("authority.zig");
 const varint = @import("varint.zig");
 const frame = @import("frame.zig");
 const settings = @import("settings.zig");
@@ -331,6 +332,49 @@ fn fuzzUniStreams(_: void, smith: *testing.Smith) anyerror!void {
 
 test "fuzz: unidirectional streams" {
     try testing.fuzz({}, fuzzUniStreams, .{ .corpus = &uni_corpus });
+}
+
+// ----------------------------------------------------------------------------
+// Authority
+// ----------------------------------------------------------------------------
+
+fn checkAuthority(input: []const u8) !void {
+    const a = authority.parse(input) orelse return;
+    try testing.expect(a.host.len > 0);
+    try testing.expect(std.mem.startsWith(u8, input, a.host));
+    try testing.expect(std.mem.indexOfAny(u8, a.host, authority.invalid_chars ++ "@") == null);
+    // Brackets enclose the whole host or are absent, and only a host in
+    // brackets has a colon.
+    const literal = a.host[0] == '[';
+    const inner = if (literal) a.host[1 .. a.host.len - 1] else a.host;
+    if (literal) try testing.expectEqual(']', a.host[a.host.len - 1]);
+    try testing.expect(std.mem.indexOfAny(u8, inner, if (literal) "[]%" else "[]:") == null);
+
+    const rest = input[a.host.len..];
+    const port = a.port orelse return testing.expect(rest.len == 0 or std.mem.eql(u8, rest, ":"));
+    try testing.expectEqual(':', rest[0]);
+    // Without its leading zeros, the port is the shortest form of its value.
+    var buf: [5]u8 = undefined;
+    const shortest = try std.fmt.bufPrint(&buf, "{d}", .{port});
+    try testing.expect(std.mem.endsWith(u8, rest, shortest));
+    for (rest[1 .. rest.len - shortest.len]) |c| try testing.expectEqual('0', c);
+}
+
+const authority_corpus = smithCorpus(&.{
+    "host",                  "host:",        "host:443",        "host:00443",
+    "host:65536",            "host:abc",     "[::1]:443",       "[::1",
+    "[::1]443",              "::1",          "[fe80::1%25en0]", "[v1.a:b]:443",
+    "[1:2:3:4:5:6:7:8]:443", "[1:2::7:8]:0", "[::192.0.2.1]:",  "user@host:443",
+});
+
+fn fuzzAuthority(_: void, smith: *testing.Smith) anyerror!void {
+    var buf: [128]u8 = undefined;
+    const len = smith.slice(&buf);
+    try checkAuthority(buf[0..len]);
+}
+
+test "fuzz: authority" {
+    try testing.fuzz({}, fuzzAuthority, .{ .corpus = &authority_corpus });
 }
 
 // ----------------------------------------------------------------------------
