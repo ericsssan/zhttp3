@@ -358,3 +358,71 @@ test "encode: more than 64 fields with the dynamic table round-trips (#31)" {
         try std.testing.expectEqualStrings(want.value, got.value);
     }
 }
+
+// ---- Representation choice ------------------------------------------------
+
+test "chooseRep: an older dynamic exact match beats a newer name match" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
+    try dyn.insert("x-a", "1"); // 0
+    try dyn.insert("x-a", "2"); // 1
+
+    const field: Field = .{ .name = "x-a", .value = "1" };
+    try std.testing.expectEqual(Rep{ .indexed_dynamic = 0 }, chooseRep(field, &dyn));
+}
+
+test "chooseRep: the newest dynamic match wins" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
+    try dyn.insert("x-a", "1"); // 0
+    try dyn.insert("x-a", "1"); // 1
+    try dyn.insert("x-a", "2"); // 2
+    try dyn.insert("x-b", "3"); // 3
+
+    const exact: Field = .{ .name = "x-a", .value = "1" };
+    try std.testing.expectEqual(Rep{ .indexed_dynamic = 1 }, chooseRep(exact, &dyn));
+    const name_only: Field = .{ .name = "x-a", .value = "other" };
+    try std.testing.expectEqual(
+        Rep{ .name_ref_dynamic = .{ .abs = 2, .value = name_only.value } },
+        chooseRep(name_only, &dyn),
+    );
+}
+
+test "chooseRep: static and dynamic table precedence" {
+    var data: [512]u8 = undefined;
+    var slots: [16]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 512);
+    try dyn.setCapacity(512);
+    try dyn.insert(":method", "GET"); // 0, also an exact static entry
+    try dyn.insert(":path", "/a"); // 1, name in the static table
+
+    // Static exact, then dynamic exact, then static name.
+    const static_exact: Field = .{ .name = ":method", .value = "GET" };
+    try std.testing.expectEqual(Rep{ .indexed_static = 17 }, chooseRep(static_exact, &dyn));
+    const dynamic_exact: Field = .{ .name = ":path", .value = "/a" };
+    try std.testing.expectEqual(Rep{ .indexed_dynamic = 1 }, chooseRep(dynamic_exact, &dyn));
+    const static_name: Field = .{ .name = ":path", .value = "/b" };
+    try std.testing.expectEqual(
+        Rep{ .name_ref_static = .{ .idx = 1, .value = static_name.value } },
+        chooseRep(static_name, &dyn),
+    );
+}
+
+test "chooseRep: empty and evicted entries are not referenced" {
+    var data: [64]u8 = undefined;
+    var slots: [4]DynamicTable.Slot = undefined;
+    var dyn = DynamicTable.init(&data, &slots, 40);
+    try dyn.setCapacity(40);
+
+    const field: Field = .{ .name = "x-a", .value = "1" };
+    try std.testing.expectEqual(Rep{ .literal_name = field }, chooseRep(field, &dyn));
+    try dyn.insert("x-a", "1"); // 0
+    try dyn.insert("x-b", "2"); // 1, evicts 0
+    try std.testing.expectEqual(Rep{ .literal_name = field }, chooseRep(field, &dyn));
+    const kept: Field = .{ .name = "x-b", .value = "2" };
+    try std.testing.expectEqual(Rep{ .indexed_dynamic = 1 }, chooseRep(kept, &dyn));
+}
