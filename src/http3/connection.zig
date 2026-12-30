@@ -393,9 +393,10 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
     if (std.mem.eql(u8, req.method, "CONNECT")) {
         const authority = req.authority orelse return error.InvalidFrame;
         if (req.scheme != null or path != null) return error.InvalidFrame;
-        // RFC 9110 §9.3.6: CONNECT has no default port.
+        // RFC 9110 §9.3.6: CONNECT has no default port, and an invalid one is
+        // refused. No TCP service can be reached on port 0.
         const target = authority_mod.parse(authority) orelse return error.InvalidFrame;
-        if (target.port == null) return error.InvalidFrame;
+        if ((target.port orelse 0) == 0) return error.InvalidFrame;
         // CONNECT DATA carries tunnel bytes rather than content (RFC 9114 §4.4).
         return req;
     }
@@ -3483,17 +3484,26 @@ test "request validation #24: CONNECT needs a host and a port" {
         .{ .name = ":method", .value = "CONNECT" },
         .{ .name = ":authority", .value = "" },
     };
-    for ([_][]const u8{ "host:443", "host:0", "host:00443", "192.0.2.1:65535", "[::1]:443", "[v1.a:b]:443" }) |value| {
+    for ([_][]const u8{ "host:443", "host:1", "host:00443", "192.0.2.1:65535", "[::1]:443", "[v1.a:b]:443" }) |value| {
         fields[1].value = value;
         try expectRequestFields(&fields, null, true);
     }
-    for ([_][]const u8{ "host", "host:", "host:abc", "host:65536", "[::1]", "[::1]:", "[::1", "[::1:443", "[::1]443", "::1:443" }) |value| {
+    for ([_][]const u8{ "host", "host:", "host:0", "host:000", "[::1]:0", "host:abc", "host:65536", "[::1]", "[::1]:", "[::1", "[::1:443", "[::1]443", "::1:443" }) |value| {
         fields[1].value = value;
         try expectRequestFields(&fields, null, false);
     }
     // Host does not supply a missing port.
     fields[1].value = "host";
     try expectRequestFields(&(fields ++ [1]QpackField{.{ .name = "host", .value = "host:443" }}), null, false);
+}
+
+test "request validation #24: a CONNECT Host can omit the port" {
+    // The example in RFC 9110 §9.3.6.
+    try expectRequestFields(&.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "server.example.com:80" },
+        .{ .name = "host", .value = "server.example.com" },
+    }, null, true);
 }
 
 test "request validation #12: rejects repeated, unknown, response and late pseudo-headers" {

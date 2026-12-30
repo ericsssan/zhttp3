@@ -97,11 +97,12 @@
   port, whether it comes from `:authority` or, for http and https, from Host.
   (#24)
   - A port that is not a decimal number up to 65535, an unclosed or invalid
-    IP literal in brackets, an IPv6 address without brackets or with a zone
-    identifier, and text between `]` and the port return `InvalidFrame`,
-    mapped to H3_MESSAGE_ERROR (RFC 3986 §§3.2.2–3.2.3).
-  - CONNECT without a port, or with an empty one, returns `InvalidFrame`
-    (RFC 9114 §4.4, RFC 9110 §9.3.6).
+    IP literal in brackets, a bracket inside a registered name, an IPv6
+    address without brackets or with a zone identifier, and text between `]`
+    and the port return `InvalidFrame`, mapped to H3_MESSAGE_ERROR (RFC 3986
+    §§3.2.2–3.2.3).
+  - CONNECT without a port, with an empty one or with port 0 returns
+    `InvalidFrame` (RFC 9114 §4.4, RFC 9110 §9.3.6).
   - An http or https push promise with such an `:authority` is left out of the
     response, and `buildPushPromise` returns `InvalidPushPromise` for it.
 - `Request` exposes optional `scheme` and `authority`. For HTTP(S) requests

@@ -161,9 +161,11 @@ as a host and port, without userinfo:
 
 - The host cannot be empty. An IPv6 address must be in brackets and have no
   zone identifier. Brackets can also hold an RFC 3986 `IPvFuture` literal.
+  A registered name is only checked for characters that delimit other parts of
+  a URI, including `[` and `]`.
 - The port is a decimal number from 0 to 65535, and leading zeros are allowed.
   `http` and `https` also accept `host` and `host:`, which mean the default
-  port. CONNECT has no default, so it needs a port.
+  port. CONNECT has no default, so it needs a port, and it cannot be 0.
 
 Other schemes allow userinfo in `:authority`, and their host and port are not
 checked. For `http` and `https`, `:authority` and Host must match byte for byte
@@ -178,7 +180,8 @@ than an interior tab. Connection-specific fields are rejected, with
 
 `Request.scheme` and `Request.authority` are optional slices borrowed for the
 handler call. For HTTP(S), `authority` falls back to Host when `:authority`
-is absent. Ordinary CONNECT has no scheme.
+is absent. Ordinary CONNECT has no scheme, and its Host is not compared with
+`:authority`, so a CONNECT handler must decide on `req.authority`, not on Host.
 
 If trailer validation fails, an error decoding the initial headers or
 checking their field limits takes precedence. This includes `TooManyHeaders`
