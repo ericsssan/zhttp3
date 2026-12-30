@@ -155,6 +155,9 @@ field values, and connection-specific field restrictions to headers and
 trailers. Then it dispatches a `Request` with the optional scheme and
 authority. See RFC 9114 §§4.2–4.4 and RFC 9110 §§5.1, 5.5.
 
+`authority.zig` parses the authority of http, https and CONNECT requests, and of
+http and https push promises, as a host and port (RFC 3986 §§3.2.2–3.2.3).
+
 `Incomplete` covers two conditions with different scope, so `requestAction`
 takes the request bytes and checks whether they end inside a frame.
 
