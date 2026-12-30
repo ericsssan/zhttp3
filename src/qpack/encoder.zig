@@ -42,22 +42,42 @@ const Rep = union(enum) {
     }
 };
 
+const DynamicMatch = struct {
+    abs: u64,
+    /// The value matches as well as the name.
+    exact: bool,
+};
+
+/// The newest dynamic entry matching `field` exactly, or else the newest one
+/// matching its name.
+fn findDynamic(dyn: *const DynamicTable, field: Field) ?DynamicMatch {
+    var name_match: ?DynamicMatch = null;
+    var abs = dyn.insert_count;
+    while (abs > 0) {
+        abs -= 1;
+        const entry = dyn.get(abs) orelse break; // this and older are evicted
+        if (!std.mem.eql(u8, field.name, entry.name)) continue;
+        if (std.mem.eql(u8, field.value, entry.value)) return .{ .abs = abs, .exact = true };
+        if (name_match == null) name_match = .{ .abs = abs, .exact = false };
+    }
+    return name_match;
+}
+
 /// Pick the representation for `field`, preferring exact matches over name
 /// references and the static table over the dynamic table.
 fn chooseRep(field: Field, dyn: ?*const DynamicTable) Rep {
     if (static_table.findExact(field.name, field.value)) |idx| {
         return .{ .indexed_static = idx };
     }
-    if (dyn) |d| {
-        if (d.findExact(field.name, field.value)) |abs| return .{ .indexed_dynamic = abs };
+    const match = if (dyn) |d| findDynamic(d, field) else null;
+    if (match) |m| {
+        if (m.exact) return .{ .indexed_dynamic = m.abs };
     }
     if (static_table.findName(field.name)) |idx| {
         return .{ .name_ref_static = .{ .idx = idx, .value = field.value } };
     }
-    if (dyn) |d| {
-        if (d.findName(field.name)) |abs| {
-            return .{ .name_ref_dynamic = .{ .abs = abs, .value = field.value } };
-        }
+    if (match) |m| {
+        return .{ .name_ref_dynamic = .{ .abs = m.abs, .value = field.value } };
     }
     return .{ .literal_name = field };
 }
