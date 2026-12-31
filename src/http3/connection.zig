@@ -58,6 +58,8 @@ pub const Config = struct {
     /// HEADERS frame, that `processRequest` accepts. A larger one fails with
     /// `error.HeaderBlockTooLarge` when `processRequest` runs after FIN.
     /// See `processRequest` for the caller's pre-FIN buffer limit.
+    /// The Connection's buffer for joined cookie lines grows with this,
+    /// `max_header_string_buf` and twice `max_header_fields`.
     max_request_header_block: usize = 16 * 1024,
     /// Largest request body, summed over every DATA frame, that
     /// `processRequest` accepts; a larger one fails with `error.BodyTooLarge`.
@@ -357,12 +359,18 @@ pub fn requestErrorCode(err: Error) H3Error {
     };
 }
 
-fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
+/// `cookie_buf` holds the joined value when there are several cookie field
+/// lines. The returned request borrows it.
+fn buildRequest(fields: []const QpackField, body: []const u8, cookie_buf: []u8) Error!Request {
     const Pseudo = enum { method, path, scheme, authority };
     var method: ?[]const u8 = null;
     var path: ?[]const u8 = null;
     var req: Request = .{ .method = "", .path = "", .query = "", .headers = .{}, .body = body };
     var content_length: ?u64 = null;
+    // The cookie entry in req.headers, and the length used in cookie_buf (0
+    // until a second line is joined).
+    var cookie: ?*server_types.HeaderField = null;
+    var cookie_len: usize = 0;
 
     for (fields) |field| {
         try validateFieldValue(field.value);
@@ -384,7 +392,22 @@ fn buildRequest(fields: []const QpackField, body: []const u8) Error!Request {
                 if (content_length != null) return error.InvalidFrame;
                 content_length = parseContentLength(field.value) orelse return error.InvalidFrame;
             }
+            const is_cookie = std.mem.eql(u8, field.name, "cookie");
+            if (is_cookie) if (cookie) |joined| {
+                // RFC 9114 §4.2.1: join cookie field lines with "; ".
+                if (cookie_len == 0) {
+                    @memcpy(cookie_buf[0..joined.value.len], joined.value);
+                    cookie_len = joined.value.len;
+                }
+                for ([_][]const u8{ "; ", field.value }) |part| {
+                    @memcpy(cookie_buf[cookie_len..][0..part.len], part);
+                    cookie_len += part.len;
+                }
+                joined.value = cookie_buf[0..cookie_len];
+                continue;
+            };
             try req.headers.add(field.name, field.value);
+            if (is_cookie) cookie = &req.headers.fields[req.headers.len - 1];
         }
     }
 
@@ -709,6 +732,10 @@ pub fn Connection(comptime cfg: Config) type {
         /// Joined request body when it spans more than one non-empty DATA
         /// frame. A body in a single frame is passed as a slice of the input.
         req_body: [cfg.max_request_body_size]u8 = undefined,
+        /// Joined cookie value when a request has several cookie field lines.
+        /// Unencoded values fit in the header block, Huffman-decoded ones in
+        /// `req_strings`, and each line adds at most one "; ".
+        req_cookie: [cfg.max_request_header_block + cfg.max_header_string_buf + 2 * cfg.max_header_fields]u8 = undefined,
 
         // ---- Lifecycle ------------------------------------------------------
 
@@ -1048,7 +1075,8 @@ pub fn Connection(comptime cfg: Config) type {
         ///         HEADERS frame (trailer section). Frames of unknown type
         ///         may appear anywhere and are skipped (§9). The handler gets
         ///         the payloads of every DATA frame joined in order. Trailer
-        ///         fields are decoded and discarded.
+        ///         fields are decoded and discarded. The handler gets several
+        ///         cookie field lines as one, joined with "; " (§4.2.1).
         ///
         /// Errors, all returned before the handler runs:
         ///   Incomplete     missing HEADERS (stream error H3_REQUEST_INCOMPLETE)
@@ -1124,7 +1152,7 @@ pub fn Connection(comptime cfg: Config) type {
             const fields = try self.decodeRequestHeaders(msg.headers);
 
             // -- 3–4. Validate fields and attach the request body -----------
-            const req = try buildRequest(fields, msg.body);
+            const req = try buildRequest(fields, msg.body, &self.req_cookie);
 
             // -- 5. Dispatch to handler ---------------------------------------
             var res: Response = .{};
@@ -4349,4 +4377,314 @@ test "uniStreamAction: codes" {
         Action{ .close_connection = .frame_unexpected },
         uniStreamAction(error.UnexpectedFrame),
     );
+}
+
+// ---- Cookie field lines joined for the handler (#29) ----------------------
+
+/// Copies the fields the handler saw, and keeps the address of the first
+/// cookie value.
+const CookieCapture = struct {
+    var calls: usize = 0;
+    var fields: [server_types.MAX_HEADERS]QpackField = undefined;
+    var count: usize = 0;
+    var strings: [32 * 1024]u8 = undefined;
+    var cookie_ptr: ?[*]const u8 = null;
+
+    fn h(req: *const Request, _: *Response) void {
+        calls += 1;
+        count = 0;
+        cookie_ptr = if (req.headers.get("cookie")) |v| v.ptr else null;
+        var pos: usize = 0;
+        for (req.headers.items()) |f| {
+            const name = strings[pos..][0..f.name.len];
+            @memcpy(name, f.name);
+            pos += name.len;
+            const value = strings[pos..][0..f.value.len];
+            @memcpy(value, f.value);
+            pos += value.len;
+            fields[count] = .{ .name = name, .value = value };
+            count += 1;
+        }
+    }
+
+    fn expect(expected: []const QpackField) !void {
+        try std.testing.expectEqual(@as(usize, 1), calls);
+        try std.testing.expectEqual(expected.len, count);
+        for (expected, fields[0..count]) |e, a| {
+            try std.testing.expectEqualStrings(e.name, a.name);
+            try std.testing.expectEqualStrings(e.value, a.value);
+        }
+    }
+};
+
+/// Writes a request HEADERS frame whose field values are coded as asked.
+const CookieRequest = struct {
+    /// GET https / with a raw :authority, 11 bytes and four fields.
+    const prefix = [_]u8{ 0, 0, 0xd1, 0xd7, 0xc1, 0x50, 4, 'h', 'o', 's', 't' };
+
+    block: [17 * 1024]u8 = prefix ++ @as([17 * 1024 - prefix.len]u8, @splat(0)),
+    len: usize = prefix.len,
+    stream: [17 * 1024 + 16]u8 = undefined,
+
+    /// A field with a raw literal name.
+    fn add(r: *CookieRequest, name: []const u8, value: []const u8) !void {
+        const name_start = r.len;
+        r.len += try qpack.int.encode(r.block[r.len..], 3, name.len);
+        r.block[name_start] |= 0x20;
+        @memcpy(r.block[r.len..][0..name.len], name);
+        r.len += name.len;
+        try r.addValue(value, false);
+    }
+
+    /// A cookie field named by static table entry 5.
+    fn addCookie(r: *CookieRequest, value: []const u8, huffman: bool) !void {
+        r.block[r.len] = 0x55;
+        r.len += 1;
+        try r.addValue(value, huffman);
+    }
+
+    fn addValue(r: *CookieRequest, value: []const u8, huffman: bool) !void {
+        const len = if (huffman) qpack.huffman.encodedLen(value) else value.len;
+        const value_start = r.len;
+        r.len += try qpack.int.encode(r.block[r.len..], 7, len);
+        if (huffman) r.block[value_start] |= 0x80;
+        if (huffman) {
+            _ = try qpack.huffman.encode(value, r.block[r.len..][0..len]);
+        } else {
+            @memcpy(r.block[r.len..][0..len], value);
+        }
+        r.len += len;
+    }
+
+    /// Add `count` raw cookies that bring the block to exactly `total` bytes.
+    fn fill(r: *CookieRequest, count: usize, total: usize) !void {
+        const value: [16 * 1024]u8 = @splat('r');
+        for (0..count) |i| {
+            const share = (total - r.len) / (count - i);
+            // A representation byte and a length of one or more bytes.
+            var value_len = share - 2;
+            var len_buf: [8]u8 = @splat(0);
+            while (1 + try qpack.int.encode(&len_buf, 7, value_len) + value_len > share) value_len -= 1;
+            try r.addCookie(value[0..value_len], false);
+        }
+    }
+
+    fn bytes(r: *CookieRequest) ![]const u8 {
+        const n = try frame.writeHeader(&r.stream, frame.FrameType.headers, r.len);
+        @memcpy(r.stream[n..][0..r.len], r.block[0..r.len]);
+        return r.stream[0 .. n + r.len];
+    }
+
+    fn send(r: *CookieRequest, conn: anytype) !void {
+        var out_buf: [256]u8 = undefined;
+        CookieCapture.calls = 0;
+        _ = try conn.processRequest(try r.bytes(), &out_buf, CookieCapture.h);
+    }
+
+    fn expectRefused(r: *CookieRequest, conn: anytype, err: Error, code: H3Error) !void {
+        var out_buf: [256]u8 = undefined;
+        CookieCapture.calls = 0;
+        try expectRequestError(err, code, conn.processRequest(try r.bytes(), &out_buf, CookieCapture.h));
+        try std.testing.expectEqual(@as(usize, 0), CookieCapture.calls);
+    }
+};
+
+fn pointsInto(ptr: [*]const u8, buf: []const u8) bool {
+    return @intFromPtr(ptr) >= @intFromPtr(buf.ptr) and @intFromPtr(ptr) < @intFromPtr(buf.ptr) + buf.len;
+}
+
+test "cookie #29: field lines are joined in order at the first one" {
+    var conn: DefaultConn = .{};
+    var two: CookieRequest = .{};
+    try two.addCookie("a=1", false);
+    try two.addCookie("b=2", false);
+    try two.send(&conn);
+    try CookieCapture.expect(&.{.{ .name = "cookie", .value = "a=1; b=2" }});
+
+    var three: CookieRequest = .{};
+    try three.add("x-a", "1");
+    try three.addCookie("a=1", false);
+    try three.add("x-b", "2");
+    try three.add("cookie", "b=2; c=3");
+    try three.add("x-c", "3");
+    try three.addCookie("d=4", false);
+    try three.send(&conn);
+    try CookieCapture.expect(&.{
+        .{ .name = "x-a", .value = "1" },
+        .{ .name = "cookie", .value = "a=1; b=2; c=3; d=4" },
+        .{ .name = "x-b", .value = "2" },
+        .{ .name = "x-c", .value = "3" },
+    });
+}
+
+test "cookie #29: one field line is not copied and none adds no field" {
+    var conn: DefaultConn = .{};
+    var raw: CookieRequest = .{};
+    try raw.addCookie("a=1; b=2", false);
+    try raw.send(&conn);
+    try CookieCapture.expect(&.{.{ .name = "cookie", .value = "a=1; b=2" }});
+    try std.testing.expect(pointsInto(CookieCapture.cookie_ptr.?, &raw.stream));
+
+    var coded: CookieRequest = .{};
+    try coded.addCookie("a=1; b=2", true);
+    try coded.send(&conn);
+    try CookieCapture.expect(&.{.{ .name = "cookie", .value = "a=1; b=2" }});
+    try std.testing.expect(pointsInto(CookieCapture.cookie_ptr.?, &conn.req_strings));
+
+    var none: CookieRequest = .{};
+    try none.add("x-a", "1");
+    try none.send(&conn);
+    try CookieCapture.expect(&.{.{ .name = "x-a", .value = "1" }});
+}
+
+test "cookie #29: Huffman-coded and unencoded values are joined" {
+    var conn: DefaultConn = .{};
+    const values = [_][]const u8{ "session=abc", "theme=dark", "lang=en" };
+    // Bit i says whether value i is Huffman-coded.
+    for (0..8) |mask| {
+        var r: CookieRequest = .{};
+        for (values, 0..) |v, i| try r.addCookie(v, (mask >> @intCast(i)) & 1 == 1);
+        // Decoded after the cookies, so it must not be overwritten by the join.
+        try r.addCookie("last=1", true);
+        r.block[r.len] = 0x50 | 4; // content-length by static name reference
+        r.len += 1;
+        try r.addValue("0", true);
+        try r.send(&conn);
+        try CookieCapture.expect(&.{
+            .{ .name = "cookie", .value = "session=abc; theme=dark; lang=en; last=1" },
+            .{ .name = "content-length", .value = "0" },
+        });
+    }
+}
+
+test "cookie #29: header block of the maximum size made of cookies" {
+    const max_block = (Config{}).max_request_header_block;
+    const max_strings = (Config{}).max_header_string_buf;
+    const count = (Config{}).max_header_fields - 4;
+    var conn: DefaultConn = .{};
+
+    var full: CookieRequest = .{};
+    try full.fill(count, max_block);
+    try std.testing.expectEqual(max_block, full.len);
+    try full.send(&conn);
+    try std.testing.expectEqual(@as(usize, 1), CookieCapture.count);
+    // Every byte of the block except the prefix and each line's name
+    // reference and three-byte length, plus the separators.
+    const joined = CookieCapture.fields[0].value;
+    try std.testing.expectEqual(count - 1, std.mem.count(u8, joined, "; "));
+    const values_len = std.mem.count(u8, joined, "r");
+    try std.testing.expectEqual(values_len + 2 * (count - 1), joined.len);
+    try std.testing.expectEqual(max_block - CookieRequest.prefix.len - 4 * count, values_len);
+
+    var over: CookieRequest = .{};
+    try over.fill(count, max_block + 1);
+    try over.expectRefused(&conn, error.HeaderBlockTooLarge, .excessive_load);
+
+    // Fill the Huffman scratch as well as the header block.
+    const zeros: [max_strings + 1]u8 = @splat('0');
+    for ([_]usize{ max_strings, max_strings + 1 }) |coded_len| {
+        var mixed: CookieRequest = .{};
+        try mixed.addCookie(zeros[0..coded_len], true);
+        try mixed.fill(count - 1, max_block);
+        if (coded_len > max_strings) {
+            try mixed.expectRefused(&conn, error.TooManyHeaders, .excessive_load);
+            continue;
+        }
+        try mixed.send(&conn);
+        try std.testing.expectEqual(@as(usize, 1), CookieCapture.count);
+        const value = CookieCapture.fields[0].value;
+        try std.testing.expectEqualStrings(zeros[0..coded_len], value[0..coded_len]);
+        try std.testing.expectEqual(
+            coded_len + 2 * (count - 1) + std.mem.count(u8, value, "r"),
+            value.len,
+        );
+    }
+}
+
+test "cookie #29: many empty cookie values" {
+    const max_cookies = server_types.MAX_HEADERS;
+    const separators: [max_cookies - 1][2]u8 = @splat("; ".*);
+    var conn: Connection(.{ .max_header_fields = max_header_fields_limit }) = .{};
+    var r: CookieRequest = .{};
+    for (0..max_cookies) |_| try r.addCookie("", false);
+    try r.send(&conn);
+    try CookieCapture.expect(&.{.{ .name = "cookie", .value = std.mem.asBytes(&separators) }});
+
+    // One line too many is refused, although the joined field would fit.
+    try r.addCookie("", false);
+    try r.expectRefused(&conn, error.TooManyHeaders, .excessive_load);
+}
+
+test "cookie #29: the joined value has its own buffer in the Connection" {
+    try std.testing.expectEqual(@as(usize, 16 * 1024 + 4 * 1024 + 128), @as(DefaultConn, undefined).req_cookie.len);
+    const Small = Connection(.{ .max_request_header_block = 256, .max_header_string_buf = 32, .max_header_fields = 8 });
+    try std.testing.expectEqual(@as(usize, 256 + 32 + 16), @as(Small, undefined).req_cookie.len);
+
+    var conn: DefaultConn = .{};
+    var r: CookieRequest = .{};
+    try r.addCookie("a=1", false);
+    try r.addCookie("b=2", true);
+    try r.send(&conn);
+    try std.testing.expect(pointsInto(CookieCapture.cookie_ptr.?, &conn.req_cookie));
+}
+
+test "cookie #29: limits count the field lines as received" {
+    var conn: DefaultConn = .{};
+    var r: CookieRequest = .{};
+    try r.addCookie("a=1", false);
+    try r.addCookie("b=2", false);
+    // Each line counts its name, value and 32 bytes.
+    const size = fieldSectionSize(&requestFields()) + 2 * (6 + 3 + 32);
+    conn.init(.{ .max_field_section_size = size });
+    try r.send(&conn);
+    conn.init(.{ .max_field_section_size = size - 1 });
+    try r.expectRefused(&conn, error.HeaderSectionTooLarge, .excessive_load);
+}
+
+test "cookie #29: an invalid character in any line is malformed" {
+    var conn: DefaultConn = .{};
+    for ([_][]const u8{ "b=\x00", "b=\n", "b=\x7f", " b=2", "b=2 " }) |bad| {
+        for (0..3) |bad_index| {
+            var r: CookieRequest = .{};
+            for (0..3) |i| try r.addCookie(if (i == bad_index) bad else "a=1", false);
+            try r.expectRefused(&conn, error.InvalidFrame, .message_error);
+        }
+    }
+}
+
+test "cookie #29: a later request does not see earlier cookies" {
+    var conn: DefaultConn = .{};
+    var first: CookieRequest = .{};
+    try first.addCookie("secret=first", false);
+    try first.addCookie("other=first", false);
+    try first.send(&conn);
+
+    var second: CookieRequest = .{};
+    try second.addCookie("a=1", false);
+    try second.addCookie("b=2", false);
+    try second.send(&conn);
+    try CookieCapture.expect(&.{.{ .name = "cookie", .value = "a=1; b=2" }});
+
+    var none: CookieRequest = .{};
+    try none.send(&conn);
+    try CookieCapture.expect(&.{});
+}
+
+test "cookie #29: other repeated fields stay separate" {
+    var conn: DefaultConn = .{};
+    var r: CookieRequest = .{};
+    try r.add("accept", "text/html");
+    try r.addCookie("a=1", false);
+    try r.add("accept", "text/plain");
+    try r.addCookie("b=2", false);
+    try r.add("cookie2", "x");
+    try r.add("cookie2", "y");
+    try r.send(&conn);
+    try CookieCapture.expect(&.{
+        .{ .name = "accept", .value = "text/html" },
+        .{ .name = "cookie", .value = "a=1; b=2" },
+        .{ .name = "accept", .value = "text/plain" },
+        .{ .name = "cookie2", .value = "x" },
+        .{ .name = "cookie2", .value = "y" },
+    });
 }
