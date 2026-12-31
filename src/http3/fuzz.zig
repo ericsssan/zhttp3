@@ -393,6 +393,9 @@ var seen: struct {
     head: bool,
     /// The path of the request, which the handler also promises.
     path: []const u8,
+    /// The cookie value, or null without one, and the number of cookie fields.
+    cookie: ?[]const u8,
+    cookie_count: usize,
     strings: [4096]u8,
     strings_len: usize,
 
@@ -423,6 +426,8 @@ fn echoHandler(req: *const Request, res: *Response) void {
     seen.field_count = 0;
     seen.strings_len = 0;
     seen.path = seen.copy(req.path);
+    seen.cookie = null;
+    seen.cookie_count = 0;
     echoField(res, "x-method", req.method);
     echoField(res, "x-path", req.path);
     echoField(res, "x-query", req.query);
@@ -431,6 +436,14 @@ fn echoHandler(req: *const Request, res: *Response) void {
         if (std.mem.eql(u8, h.name, "te")) continue;
         // Nor is content-length in a 2xx reply to CONNECT.
         if (tunnel and std.mem.eql(u8, h.name, "content-length")) continue;
+        if (std.mem.eql(u8, h.name, "cookie")) {
+            seen.cookie = seen.copy(h.value);
+            seen.cookie_count += 1;
+            // Joining an empty last line leaves a trailing space, which a
+            // response value cannot have.
+            echoField(res, h.name, std.mem.trimEnd(u8, h.value, " "));
+            continue;
+        }
         echoField(res, h.name, h.value);
     }
     const p = res.addPush("GET", req.path) catch unreachable;
@@ -453,6 +466,32 @@ fn joinData(input: []const u8, out: []u8) ![]const u8 {
         pos = end;
     }
     return out[0..len];
+}
+
+/// Check that the handler saw the cookie lines of the request's first HEADERS
+/// frame as one field, joined with "; ".
+fn checkCookie(input: []const u8) !void {
+    var pos: usize = 0;
+    const block = while (true) {
+        const h = try frame.parseHeader(input[pos..]);
+        const start = pos + h.header_len;
+        pos = start + @as(usize, @intCast(h.payload_len));
+        if (h.frame_type == frame.FrameType.headers) break input[start..pos];
+    };
+    var fields: [server_types.MAX_HEADERS]qpack.Field = undefined;
+    var strings: [512]u8 = undefined;
+    const count = try qpack.decoder.decode(block, &fields, &strings, null);
+    var joined: [1024]u8 = undefined;
+    var len: usize = 0;
+    var lines: usize = 0;
+    for (fields[0..count]) |f| {
+        if (!std.mem.eql(u8, f.name, "cookie")) continue;
+        const part = try std.fmt.bufPrint(joined[len..], "{s}{s}", .{ if (lines > 0) "; " else "", f.value });
+        len += part.len;
+        lines += 1;
+    }
+    try testing.expectEqual(@min(lines, 1), seen.cookie_count);
+    if (lines > 0) try testing.expectEqualStrings(joined[0..len], seen.cookie.?);
 }
 
 fn expectField(name: []const u8, value: []const u8, actual: qpack.Field) !void {
@@ -524,6 +563,7 @@ fn checkRequest(input: []const u8) !void {
         var joined: [64]u8 = undefined;
         const body = try joinData(input, &joined);
         try testing.expectEqualSlices(u8, body, seen.body[0..seen.body_len]);
+        try checkCookie(input);
         try checkResponse(out[0..n], if (seen.head) "" else body);
     } else |err| {
         _ = connection.requestErrorCode(err);
@@ -552,6 +592,9 @@ const request_seeds = [_][]const u8{
         shortFrame(0x00, "0123456789abcdef") ++ shortFrame(0x00, "tail"),
     // CONNECT.
     shortFrame(0x01, &.{ 0x00, 0x00, 0xcf, 0x50, 0x08, 'h', 'o', 's', 't', ':', '4', '4', '3' }),
+    // Cookie lines: unencoded, another field, Huffman-coded "host", empty.
+    shortFrame(0x01, &(get_block ++ [_]u8{ 0x55, 0x03, 'a', '=', '1', 0x23, 'x', '-', 'a', 0x01, 'b' } ++
+        [_]u8{ 0x55, 0x83, 0x9c, 0xe8, 0x4f, 0xc5 })),
     // Errors: DATA first, SETTINGS on a request stream, truncated frame,
     // uppercase field name.
     shortFrame(0x00, "x"),
@@ -573,7 +616,7 @@ test "fuzz: request stream" {
 
 // A seed that stopped parsing would leave the fuzzer exploring errors only.
 test "fuzz: valid seeds reach the handler and the settled control state" {
-    for (request_seeds[0..5]) |seed| {
+    for (request_seeds[0..6]) |seed| {
         seen.called = false;
         try checkRequest(seed);
         try testing.expect(seen.called);

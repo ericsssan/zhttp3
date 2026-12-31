@@ -176,6 +176,12 @@
 
 ### Fixed
 
+- A request with several `cookie` field lines reaches the handler with one
+  `cookie` field, at the position of the first line and with the values joined
+  with `; ` (RFC 9114 §4.2.1). `Headers.get("cookie")` returned only the first
+  line before. The buffer for the joined value adds
+  `max_request_header_block + max_header_string_buf + 2 * max_header_fields`
+  bytes to each `Connection`, 20,608 with the default `Config`. (#29)
 - `Headers.get()` uses the same length check as `Headers.items()`. (#36)
 - QPACK encoder stream: the table capacity applies to the decoded length of a
   Huffman-coded name or value, not the coded length, so an entry that fits

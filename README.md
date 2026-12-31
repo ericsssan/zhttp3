@@ -178,6 +178,12 @@ than an interior tab. Connection-specific fields are rejected, with
 `te: trailers` allowed in initial headers (RFC 9114 §§4.2, 10.3 and RFC
 9110 §§5.1, 5.5).
 
+A client can split its cookies over several `cookie` field lines. The handler
+gets them as one `cookie` field at the position of the first line, with the
+values joined in order with `; ` (RFC 9114 §4.2.1). Field limits count the
+lines as received. An empty line adds an empty value, so the joined value can
+end with `; `. Like every request slice, it is valid until the handler returns.
+
 `Request.scheme` and `Request.authority` are optional slices borrowed for the
 handler call. For HTTP(S), `authority` falls back to Host when `:authority`
 is absent. Ordinary CONNECT has no scheme, and its Host is not compared with
@@ -229,6 +235,7 @@ oversized payload to arrive.
 | Initial request HEADERS block (`Config.max_request_header_block`) | 16 KiB | `HeaderBlockTooLarge` → 431 or stream reset with H3_EXCESSIVE_LOAD |
 | Decoded field count (`Config.max_header_fields`) | 64 per header or trailer section | `TooManyHeaders` → 431 or stream reset with H3_EXCESSIVE_LOAD |
 | Huffman-decoded names and values (`Config.max_header_string_buf`) | 4 KiB per header or trailer section | `TooManyHeaders` → 431 or stream reset with H3_EXCESSIVE_LOAD |
+| Several `cookie` field lines joined into one value (`max_request_header_block + max_header_string_buf + 2 * max_header_fields`) | 20,608 bytes, held in every `Connection` | cannot be exceeded within the three limits above |
 | Request body (`Config.max_request_body_size`) | 64 KiB | `BodyTooLarge` → 413 or stream reset with H3_EXCESSIVE_LOAD |
 | Encoded trailers, unknown payloads and frame headers other than the initial HEADERS (`Config.max_request_skipped_size`) | 16 KiB per request | `SkippedFramesTooLarge` → connection close with H3_EXCESSIVE_LOAD |
 | Decoded header or trailer section vs our `max_field_section_size` (RFC 9114 §4.2.2) | unlimited unless set | `HeaderSectionTooLarge` → 431 or stream reset with H3_EXCESSIVE_LOAD |
